@@ -12,6 +12,7 @@ namespace
         uint32_t sizeBytes = 0;
         uint32_t baseLbn = 0;
         uint32_t sectors = 0;
+        uint64_t hostOffsetBytes = 0; // where baseLbn starts inside hostPath (non-zero for image-backed files)
     };
 
     std::unordered_map<std::string, CdFileEntry> g_cdFilesByKey;
@@ -322,6 +323,115 @@ namespace
         }
     }
 
+    // ISO 9660 lookup inside the configured disc image. Files found this way keep their real
+    // extent (LSN and size), so sceCdSearchFile returns the LSNs the game expects, and file
+    // reads and raw sector reads of the same disc agree. Pseudo LBNs (kCdPseudoLbnStart) can
+    // overlap real sectors on large DVD images.
+    bool findIsoFile(const std::filesystem::path &image, const std::string &ps2Path,
+                     uint32_t &lsnOut, uint32_t &sizeOut)
+    {
+        std::ifstream f(image, std::ios::binary);
+        if (!f.is_open())
+        {
+            return false;
+        }
+        auto readAt = [&f](uint64_t offset, uint8_t *dst, size_t count)
+        {
+            f.clear();
+            f.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+            f.read(reinterpret_cast<char *>(dst), static_cast<std::streamsize>(count));
+            return static_cast<size_t>(f.gcount()) == count;
+        };
+        auto le32 = [](const uint8_t *p)
+        {
+            return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+                   (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+        };
+
+        uint8_t pvd[kCdSectorSize];
+        if (!readAt(16ull * kCdSectorSize, pvd, sizeof(pvd)) || pvd[0] != 1 || std::memcmp(pvd + 1, "CD001", 5) != 0)
+        {
+            return false;
+        }
+        uint32_t dirLsn = le32(pvd + 156 + 2);
+        uint32_t dirSize = le32(pvd + 156 + 10);
+
+        std::vector<std::string> parts;
+        {
+            const std::string rel = normalizeCdPathNoPrefix(ps2Path);
+            size_t start = 0;
+            while (start <= rel.size())
+            {
+                const size_t slash = rel.find('/', start);
+                const std::string part = rel.substr(start, slash == std::string::npos ? std::string::npos : slash - start);
+                if (!part.empty())
+                {
+                    parts.push_back(toLowerAscii(stripIsoVersionSuffix(part)));
+                }
+                if (slash == std::string::npos)
+                {
+                    break;
+                }
+                start = slash + 1;
+            }
+        }
+        if (parts.empty())
+        {
+            return false;
+        }
+
+        std::vector<uint8_t> dir;
+        for (size_t i = 0; i < parts.size(); ++i)
+        {
+            if (dirSize == 0 || dirSize > (16u << 20))
+            {
+                return false;
+            }
+            dir.resize(dirSize);
+            if (!readAt(static_cast<uint64_t>(dirLsn) * kCdSectorSize, dir.data(), dir.size()))
+            {
+                return false;
+            }
+            const bool last = (i + 1 == parts.size());
+            bool found = false;
+            size_t pos = 0;
+            while (pos < dir.size())
+            {
+                const uint8_t len = dir[pos];
+                if (len == 0)
+                {
+                    pos = (pos / kCdSectorSize + 1) * kCdSectorSize; // records never cross sectors
+                    continue;
+                }
+                if (len < 34 || pos + len > dir.size())
+                {
+                    return false;
+                }
+                const uint8_t nameLen = dir[pos + 32];
+                const bool isDir = (dir[pos + 25] & 0x02) != 0;
+                if (33u + nameLen <= len && !(nameLen == 1 && dir[pos + 33] <= 1))
+                {
+                    const std::string name(reinterpret_cast<const char *>(&dir[pos + 33]), nameLen);
+                    if (toLowerAscii(stripIsoVersionSuffix(name)) == parts[i] && isDir != last)
+                    {
+                        dirLsn = le32(&dir[pos + 2]);
+                        dirSize = le32(&dir[pos + 10]);
+                        found = true;
+                        break;
+                    }
+                }
+                pos += len;
+            }
+            if (!found)
+            {
+                return false;
+            }
+        }
+        lsnOut = dirLsn;
+        sizeOut = dirSize;
+        return true;
+    }
+
     bool registerCdFile(const std::string &ps2Path, CdFileEntry &entryOut)
     {
         const std::string key = cdPathKey(ps2Path);
@@ -337,6 +447,26 @@ namespace
             entryOut = existing->second;
             g_lastCdError = 0;
             return true;
+        }
+
+        const std::filesystem::path image = getCdImagePath();
+        if (!image.empty())
+        {
+            uint32_t lsn = 0;
+            uint32_t size = 0;
+            if (findIsoFile(image, ps2Path, lsn, size))
+            {
+                CdFileEntry entry;
+                entry.hostPath = image;
+                entry.sizeBytes = size;
+                entry.baseLbn = lsn;
+                entry.sectors = sectorsForBytes(size);
+                entry.hostOffsetBytes = static_cast<uint64_t>(lsn) * kCdSectorSize;
+                g_cdFilesByKey.emplace(key, entry);
+                entryOut = entry;
+                g_lastCdError = 0;
+                return true;
+            }
         }
 
         const std::filesystem::path root = getCdRootPath();
@@ -443,7 +573,7 @@ namespace
             }
 
             const uint64_t relativeLbn = static_cast<uint64_t>(lbn - entry.baseLbn);
-            const uint64_t offset = relativeLbn * kCdSectorSize;
+            const uint64_t offset = entry.hostOffsetBytes + relativeLbn * kCdSectorSize;
             return readHostRange(entry.hostPath, offset, dst, byteCount);
         }
 
