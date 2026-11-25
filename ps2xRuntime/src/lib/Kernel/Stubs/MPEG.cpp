@@ -2402,7 +2402,7 @@ namespace ps2_stubs
             const bool supplied = getRegU32(&callbackCtx, 2) != 0u;
             runtime->guestFree(cbDataAddr);
             // After a drain round the picture fetch itself has not run yet: run it in full.
-            getMpegPicture(rdram, &parent, runtime, drainRound ? true : supplied);
+            getMpegPicture(rdram, &parent, runtime, drainRound ? true : supplied, false); // never a second drain round
         };
         runtime->eeScheduler().invokeCurrent(std::move(invocation));
     }

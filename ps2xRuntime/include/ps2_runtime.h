@@ -382,6 +382,7 @@ public:
     // HLE packets, default thread stacks). They come from an arena above the game heap limit, so
     // they neither depend on nor disturb the heap the game allocates from. Free with guestFree.
     uint32_t runtimeAlloc(uint32_t size, uint32_t alignment = 16u);
+    static constexpr uint32_t runtimeArenaBase() { return 0x01F00000u; }
     uint32_t guestCalloc(uint32_t count, uint32_t size, uint32_t alignment = 16u);
     uint32_t guestRealloc(uint32_t guestAddr, uint32_t newSize, uint32_t alignment = 16u);
     void guestFree(uint32_t guestAddr);

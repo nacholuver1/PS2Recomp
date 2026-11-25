@@ -463,11 +463,9 @@ public:
     std::array<EeTimer, 4> m_eeTimers{};
     bool tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr);
     bool tryStartIpuDma(uint32_t channelBase, uint32_t chcr);
-public:
     // The libmpeg HLE decodes on the host and never drives the IPU. While it is in use, a toIPU
     // transfer is consumed at once instead of waiting for an IPU that is given no commands.
     void setHostDecoderOwnsToIpu(bool owns) { m_hostDecoderOwnsToIpu.store(owns, std::memory_order_relaxed); }
-private:
     void serviceIpuDma();
     bool appendDmaSource(uint32_t address, uint32_t bytes, std::vector<uint8_t> &out) const;
     void completeDmacChannel(uint32_t channelBase, uint32_t cause);

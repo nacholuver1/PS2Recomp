@@ -98,6 +98,7 @@ namespace
     // Runtime-private arena (PS2Runtime::runtimeAlloc): the first 512 KB above the game heap limit.
     // The async callback stacks keep the rest of that last megabyte.
     constexpr uint32_t kRuntimeArenaBase = kGuestHeapHardLimit;
+    static_assert(kRuntimeArenaBase == PS2Runtime::runtimeArenaBase());
     constexpr uint32_t kRuntimeArenaEnd = 0x01F80000u;
 
     constexpr uint32_t COP0_CAUSE_EXCCODE_MASK = 0x0000007Cu;
@@ -2052,7 +2053,19 @@ uint32_t PS2Runtime::runtimeAlloc(uint32_t size, uint32_t alignment)
     {
         alignment = 16u;
     }
-    const uint32_t allocSize = (size + 15u) & ~15u;
+    const uint32_t allocSize = (size + 15u) & ~15u; // size <= 512 KB here, no wrap
+
+    {
+        // The arena assumes nothing of the guest lives above the heap limit. If a loaded image
+        // reaches into it (the suggested heap base is the end of the loaded segments), stand
+        // aside and use the ordinary guest heap, as before the arena existed.
+        std::lock_guard<std::mutex> heapLock(m_guestHeapMutex);
+        if (m_guestHeapSuggestedBase > kRuntimeArenaBase)
+        {
+            ensureGuestHeapInitializedLocked();
+            return allocateGuestBlockLocked(size, alignment);
+        }
+    }
 
     std::lock_guard<std::mutex> lock(m_runtimeArenaMutex);
     if (m_runtimeArenaBlocks.empty())
@@ -2105,12 +2118,14 @@ bool PS2Runtime::runtimeFree(uint32_t guestAddr)
         return false;
     }
     std::lock_guard<std::mutex> lock(m_runtimeArenaMutex);
+    bool matched = false;
     for (size_t i = 0; i < m_runtimeArenaBlocks.size(); ++i)
     {
         if (m_runtimeArenaBlocks[i].free || m_runtimeArenaBlocks[i].addr != address)
         {
             continue;
         }
+        matched = true;
         m_runtimeArenaBlocks[i].free = true;
         if (i + 1u < m_runtimeArenaBlocks.size() && m_runtimeArenaBlocks[i + 1u].free)
         {
@@ -2124,7 +2139,18 @@ bool PS2Runtime::runtimeFree(uint32_t guestAddr)
         }
         break;
     }
-    return true; // the address belongs to the arena, whether or not a live block matched
+    if (!matched && !m_runtimeArenaBlocks.empty())
+    {
+        static uint32_t badFreeLogCount = 0;
+        if (badFreeLogCount < 8u)
+        {
+            std::cerr << "[runtime] free of 0x" << std::hex << address << std::dec
+                      << " inside the private arena matches no live block (double free?)" << std::endl;
+            ++badFreeLogCount;
+        }
+    }
+    // True for every arena address: it must never be handed to the game heap, matched or not.
+    return true;
 }
 
 void PS2Runtime::guestFree(uint32_t guestAddr)

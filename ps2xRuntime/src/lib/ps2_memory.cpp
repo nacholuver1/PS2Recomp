@@ -1399,7 +1399,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             dataEnd = tagData + tagQwc * 16u;
                             tagAddr += 16u;
                             break;
-                        default: // call, ret, end: data follows the tag, then end
+                        default: // end (7): data follows the tag, then end. call (5) and ret (6) need the
+                                 // ASR address stack, which only the VIF0, VIF1 and GIF channels have, so
+                                 // on toIPU they cannot continue a chain: treat them as the end too.
                             dataEnd = tagAddr + 16u + tagQwc * 16u;
                             tagAddr += 16u;
                             last = true;
