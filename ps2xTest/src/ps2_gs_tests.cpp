@@ -5482,7 +5482,7 @@ void register_ps2_gs_tests()
             ps2_stubs::sceGsExecLoadImage(rdram, &loadCtx, &runtime);
 
             uint64_t bitbltbuf = 0u;
-            std::memcpy(&bitbltbuf, rdram + runtime.guestHeapBase() + 16u, sizeof(bitbltbuf));
+            std::memcpy(&bitbltbuf, rdram + PS2Runtime::runtimeArenaBase() + 16u, sizeof(bitbltbuf));
             t.Equals(static_cast<uint32_t>((bitbltbuf >> 32u) & 0x3FFFu), 11202u,
                      "BITBLTBUF.DBP should be the block address the game passed");
         });
@@ -5506,7 +5506,7 @@ void register_ps2_gs_tests()
             ps2_stubs::sceGsExecLoadImage(rdram, &loadCtx, &runtime);
 
             uint64_t imageTag = 0u;
-            std::memcpy(&imageTag, rdram + runtime.guestHeapBase() + 5u * 16u, sizeof(imageTag));
+            std::memcpy(&imageTag, rdram + PS2Runtime::runtimeArenaBase() + 5u * 16u, sizeof(imageTag));
             t.Equals(imageTag & 0x7FFFull, 8ull, "a 16x16 PSMT4HH image is 128 bytes, eight quadwords");
             t.Equals(runtime.gs().ReadVram(0x2Cu, 0u, 1u, 0u, 0u), 1u, "the first texel should land in the high nibble plane");
             t.Equals(runtime.gs().ReadVram(0x2Cu, 0u, 1u, 1u, 0u), 3u, "the second texel comes from the upper half of the byte");
