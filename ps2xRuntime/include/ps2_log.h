@@ -199,10 +199,17 @@ inline void print_saved_location()
 }
 }
 
+// The per-function enter/exit tracker writes and flushes two lines per guest call, which slows
+// call-heavy guest loops by orders of magnitude (a 2-minute run wrote a 1.7 GB log). It has its
+// own switch (PS2X_ENABLE_FUNCTION_LOG_TRACKER) so the other verbose logs can stay on without it.
+#ifdef PS2_FUNCTION_LOG_TRACKER
 #define PS_LOG_ENTRY(name) \
     ps2_log::log_entry(name); \
     struct _ps2_log_guard_ { const char *_n; _ps2_log_guard_(const char *n) : _n(n) {} \
         ~_ps2_log_guard_() { ps2_log::log_exit(_n); } } _ps2_log_guard_(name)
+#else
+#define PS_LOG_ENTRY(name) ((void)0)
+#endif
 #define PS2_IF_AGRESSIVE_LOGS(code) \
     do                              \
     {                               \

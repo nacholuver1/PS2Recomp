@@ -414,6 +414,10 @@ namespace
                     const std::string name(reinterpret_cast<const char *>(&dir[pos + 33]), nameLen);
                     if (toLowerAscii(stripIsoVersionSuffix(name)) == parts[i] && isDir != last)
                     {
+                        if ((dir[pos + 25] & 0x80) != 0)
+                        {
+                            return false; // multi-extent file: one LSN + size cannot describe it
+                        }
                         dirLsn = le32(&dir[pos + 2]);
                         dirSize = le32(&dir[pos + 10]);
                         found = true;
@@ -426,6 +430,13 @@ namespace
             {
                 return false;
             }
+        }
+        // The extent must lie inside the image.
+        std::error_code sizeEc;
+        const uint64_t imageBytes = static_cast<uint64_t>(std::filesystem::file_size(image, sizeEc));
+        if (sizeEc || static_cast<uint64_t>(dirLsn) * kCdSectorSize + dirSize > imageBytes)
+        {
+            return false;
         }
         lsnOut = dirLsn;
         sizeOut = dirSize;
@@ -514,6 +525,14 @@ namespace
         {
             g_lastCdError = -1;
             return false;
+        }
+
+        // A loose file next to a configured image (not found inside it) gets a pseudo LBN past
+        // the image's last sector, so it can never shadow real sectors of the image.
+        uint64_t imageSectors = 0;
+        if (tryGetCdImageTotalSectors(imageSectors) && g_nextPseudoLbn <= imageSectors)
+        {
+            g_nextPseudoLbn = static_cast<uint32_t>(std::min<uint64_t>(imageSectors + 1u, 0xFFFFFFFFu));
         }
 
         CdFileEntry entry;
