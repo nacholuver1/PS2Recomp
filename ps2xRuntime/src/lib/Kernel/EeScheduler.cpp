@@ -1928,7 +1928,12 @@ void EeScheduler::processEvent(const EeEvent &event)
             GuestInvocation invocation{};
             invocation.kind = GuestInvocationKind::GsCallback;
             invocation.context.pc = m_gsVSyncCallback;
-            SET_GPR_U32(&invocation.context, 4, static_cast<uint32_t>(m_vsyncTick));
+            // libgraph installs the callback with AddIntcHandler(INTC_VBLANK_S, func, 0), so on
+            // hardware it runs as an INTC handler: a0 = cause (2), a1 = the registered argument (0),
+            // the same convention dispatchIrq uses. Games check a0 (Kessen II returns early unless
+            // a0 == 2), so passing the vsync tick count here stalled their frame loops.
+            SET_GPR_U32(&invocation.context, 4, 2u);
+            SET_GPR_U32(&invocation.context, 5, 0u);
             SET_GPR_U32(&invocation.context, 28, m_gsVSyncCallbackGp);
             SET_GPR_U32(&invocation.context, 29, m_gsVSyncCallbackSp);
             SET_GPR_U32(&invocation.context, 31, 0u);
