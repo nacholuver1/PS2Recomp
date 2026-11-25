@@ -1453,7 +1453,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     uint32_t asr1 = ps2DmacAddressToEe(m_ioRegisters[channelBase + 0x50]);
                     uint32_t asp = (chcr >> 4) & 0x3u;
                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
-                    const int kMaxChainTags = 4096;
+                    // Only a guard against tag loops: a long frame needs far more than a few
+                    // thousand tags (a battle scene's display list runs to tens of thousands).
+                    const int kMaxChainTags = 1 << 20;
                     std::vector<uint8_t> chainBuf;
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
@@ -1642,6 +1644,24 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             endChain = true;
                         if (endChain)
                             break;
+                    }
+
+                    if (tagsProcessed >= kMaxChainTags)
+                    {
+                        std::cerr << "[dma] chain on channel 0x" << std::hex << channelBase
+                                  << " exceeded the tag limit at TADR 0x" << tagAddr << std::dec << std::endl;
+                    }
+                    {
+                        // The longest chain seen so far, reported when it grows past the old 4096-tag
+                        // cap, so a log shows whether a game needed the higher limit.
+                        static std::atomic<int> s_longestChain{4096};
+                        int longest = s_longestChain.load(std::memory_order_relaxed);
+                        if (tagsProcessed > longest &&
+                            s_longestChain.compare_exchange_strong(longest, tagsProcessed, std::memory_order_relaxed))
+                        {
+                            std::cerr << "[dma] longest chain so far: " << tagsProcessed << " tags on channel 0x"
+                                      << std::hex << channelBase << std::dec << std::endl;
+                        }
                     }
 
                     if (stalled)

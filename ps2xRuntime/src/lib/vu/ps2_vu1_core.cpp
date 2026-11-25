@@ -1668,6 +1668,23 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
 }
 
+namespace
+{
+    // A microprogram that runs out of its cycle budget is cut off: the next MSCAL starts another
+    // program and the rest of this one's vertices are never kicked (missing geometry). Say so,
+    // the first few times and then every 1000th.
+    void reportBudgetExhausted(uint32_t maxCycles)
+    {
+        static uint32_t s_count = 0u;
+        ++s_count;
+        if (s_count <= 5u || (s_count % 1000u) == 0u)
+        {
+            std::fprintf(stderr, "[VU1] program cut off after its %u-cycle budget (occurrence %u)\n",
+                         maxCycles, s_count);
+        }
+    }
+}
+
 void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                          uint8_t *vuData, uint32_t dataSize,
                          GS &gs, PS2Memory *memory, uint32_t maxCycles)
@@ -1700,6 +1717,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             if (readyCycle >= budgetEnd)
             {
                 advanceTo(budgetEnd);
+                reportBudgetExhausted(maxCycles);
                 break;
             }
             advanceTo(readyCycle);
