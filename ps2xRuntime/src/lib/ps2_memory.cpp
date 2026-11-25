@@ -270,12 +270,14 @@ PS2Memory::~PS2Memory()
 
     if (m_vu1Code)
     {
-        delete[] m_vu1Code;
+        if (!m_vu1MemoryExternal)
+            delete[] m_vu1Code;
         m_vu1Code = nullptr;
     }
     if (m_vu1Data)
     {
-        delete[] m_vu1Data;
+        if (!m_vu1MemoryExternal)
+            delete[] m_vu1Data;
         m_vu1Data = nullptr;
     }
     if (m_vu0Code)
@@ -306,8 +308,11 @@ bool PS2Memory::initialize(size_t ramSize)
         delete[] m_gsVRAM;
         delete[] m_vu0Code;
         delete[] m_vu0Data;
-        delete[] m_vu1Code;
-        delete[] m_vu1Data;
+        if (!m_vu1MemoryExternal)
+        {
+            delete[] m_vu1Code;
+            delete[] m_vu1Data;
+        }
         m_rdram = nullptr;
         m_scratchpad = nullptr;
         ps2SetScratchpadHostPtr(nullptr);
@@ -378,8 +383,9 @@ bool PS2Memory::initialize(size_t ramSize)
         std::memset(m_vu0Code, 0, PS2_VU0_CODE_SIZE);
         std::memset(m_vu0Data, 0, PS2_VU0_DATA_SIZE);
 
-        m_vu1Code = new uint8_t[PS2_VU1_CODE_SIZE];
-        m_vu1Data = new uint8_t[PS2_VU1_DATA_SIZE];
+        m_vu1MemoryExternal = s_externalVu1Code != nullptr && s_externalVu1Data != nullptr;
+        m_vu1Code = m_vu1MemoryExternal ? s_externalVu1Code : new uint8_t[PS2_VU1_CODE_SIZE];
+        m_vu1Data = m_vu1MemoryExternal ? s_externalVu1Data : new uint8_t[PS2_VU1_DATA_SIZE];
         std::memset(m_vu1Code, 0, PS2_VU1_CODE_SIZE);
         std::memset(m_vu1Data, 0, PS2_VU1_DATA_SIZE);
         markVU0CodeModified();

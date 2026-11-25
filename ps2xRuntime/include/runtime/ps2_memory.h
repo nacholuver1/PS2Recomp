@@ -334,6 +334,16 @@ public:
     using Vu1MscntCallback = std::function<void(uint32_t top, uint32_t itop)>;
     void setVu1MscntCallback(Vu1MscntCallback cb) { m_vu1MscntCallback = std::move(cb); }
 
+    // A host VU1 engine that needs VU1 micro and data memory at addresses of its own (a JIT that
+    // encodes VU memory displacements into its code) lends its two buffers here before
+    // initialize(): PS2_VU1_CODE_SIZE and PS2_VU1_DATA_SIZE bytes. They are used instead of
+    // allocated ones and are never freed. VIF1 UNPACK and MPG and the EE's mapped access at
+    // 0x11008000 / 0x1100C000 then work on the engine's memory directly.
+    static void setExternalVu1Memory(uint8_t *code, uint8_t *data)
+    {
+        s_externalVu1Code = code;
+        s_externalVu1Data = data;
+    }
     uint8_t *getVU1Code() { return m_vu1Code; }
     const uint8_t *getVU1Code() const { return m_vu1Code; }
     uint8_t *getVU1Data() { return m_vu1Data; }
@@ -418,6 +428,9 @@ public:
     uint8_t *m_vu0Data = nullptr;
     uint8_t *m_vu1Code = nullptr;
     uint8_t *m_vu1Data = nullptr;
+    bool m_vu1MemoryExternal = false;
+    static inline uint8_t *s_externalVu1Code = nullptr;
+    static inline uint8_t *s_externalVu1Data = nullptr;
     bool m_path3Masked = false;
     uint32_t m_vif1PendingPath2ImageQwc = 0u;
     bool m_vif1PendingPath2DirectHl = false;
