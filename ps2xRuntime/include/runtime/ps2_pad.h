@@ -1,6 +1,7 @@
 #ifndef PS2_PAD_H
 #define PS2_PAD_H
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -11,6 +12,15 @@ public:
     ~PSPadBackend() = default;
 
     bool readState(int port, int slot, uint8_t *data, size_t size);
+
+    // Scripted input for unattended test runs: buttons in this mask (PS2 pad bit layout, 1 =
+    // pressed: SELECT 0x0001, START 0x0008, UP 0x0010, RIGHT 0x0020, DOWN 0x0040, LEFT 0x0080,
+    // L2 0x0100, R2 0x0200, L1 0x0400, R1 0x0800, TRIANGLE 0x1000, CIRCLE 0x2000, CROSS 0x4000,
+    // SQUARE 0x8000) read as pressed in addition to the real controller or keyboard.
+    void setScriptedButtons(uint16_t pressedMask) noexcept { m_scriptedButtons.store(pressedMask, std::memory_order_relaxed); }
+
+private:
+    std::atomic<uint16_t> m_scriptedButtons{0};
 };
 
 #endif

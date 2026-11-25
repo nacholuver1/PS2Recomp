@@ -338,6 +338,14 @@ public:
     // TODO remove this later need to update all tests
     bool registerFunction(uint32_t address, RecompiledFunction func);
     RecompiledFunction lookupFunction(uint32_t address);
+
+    // Overlay resolver. A game can load different code at the same guest addresses at
+    // different times (overlays); one dense generated table cannot describe that. When the
+    // generated table has no function for an address, lookupFunction and hasFunction ask this
+    // host callback, which returns the recompiled function of whichever overlay is loaded at
+    // that address right now, or nullptr. The runtime knows nothing about overlay formats.
+    using OverlayResolver = RecompiledFunction (*)(uint32_t address, const uint8_t *rdram, void *user);
+    static void setOverlayResolver(OverlayResolver resolver, void *user);
     bool hasFunction(uint32_t address) const;
     bool dispatchGuestBranch(uint8_t *rdram,
                              R5900Context *ctx,

@@ -95,9 +95,17 @@ namespace ps2recomp
             }
             if (entryTarget.empty())
             {
-                throw std::runtime_error("No entry function name available for registration.");
+                // A secondary set in register-function mode (an overlay, a second module) need not
+                // contain the ELF entry point: it then has no bootstrap entry to register.
+                if (cg.m_tableRegisterFunction.empty())
+                {
+                    throw std::runtime_error("No entry function name available for registration.");
+                }
             }
-            addEntry(cg.m_bootstrapInfo.entry, entryTarget);
+            else
+            {
+                addEntry(cg.m_bootstrapInfo.entry, entryTarget);
+            }
         }
 
         for (const auto &[address, name] : normalFunctions)

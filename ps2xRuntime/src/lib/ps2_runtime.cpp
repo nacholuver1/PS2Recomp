@@ -1181,6 +1181,24 @@ namespace
     }
 }
 
+namespace
+{
+    std::atomic<PS2Runtime::OverlayResolver> g_overlayResolver{nullptr};
+    std::atomic<void *> g_overlayResolverUser{nullptr};
+
+    PS2Runtime::RecompiledFunction resolveOverlayFunction(uint32_t address, const uint8_t *rdram)
+    {
+        const PS2Runtime::OverlayResolver resolver = g_overlayResolver.load(std::memory_order_acquire);
+        return resolver ? resolver(address, rdram, g_overlayResolverUser.load(std::memory_order_acquire)) : nullptr;
+    }
+}
+
+void PS2Runtime::setOverlayResolver(OverlayResolver resolver, void *user)
+{
+    g_overlayResolverUser.store(user, std::memory_order_release);
+    g_overlayResolver.store(resolver, std::memory_order_release);
+}
+
 bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
 {
     uint32_t slot = 0u;
@@ -1205,7 +1223,11 @@ bool PS2Runtime::registerFunction(uint32_t address, RecompiledFunction func)
 bool PS2Runtime::hasFunction(uint32_t address) const
 {
     uint32_t slot = 0u;
-    return generatedFunctionTableSlot(address, slot) && g_ps2RecompiledFunctionTable[slot] != nullptr;
+    if (generatedFunctionTableSlot(address, slot) && g_ps2RecompiledFunctionTable[slot] != nullptr)
+    {
+        return true;
+    }
+    return resolveOverlayFunction(address, const_cast<PS2Memory &>(m_memory).getRDRAM()) != nullptr;
 }
 
 const char *describeGuestBranchKind(PS2Runtime::GuestBranchKind kind)
@@ -1239,6 +1261,11 @@ PS2Runtime::RecompiledFunction PS2Runtime::lookupFunction(uint32_t address)
         {
             return fn;
         }
+    }
+
+    if (RecompiledFunction overlayFn = resolveOverlayFunction(address, m_memory.getRDRAM()))
+    {
+        return overlayFn;
     }
 
     std::cerr << "Error: No exact recompiled function for guest PC 0x" << std::hex << address

@@ -119,6 +119,8 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             clearBit(PAD_SELECT);
     }
 
+    btns &= static_cast<uint16_t>(~m_scriptedButtons.load(std::memory_order_relaxed)); // active-low
+
     data[2] = static_cast<uint8_t>(btns & 0xFF);
     data[3] = static_cast<uint8_t>(btns >> 8);
     return true;
