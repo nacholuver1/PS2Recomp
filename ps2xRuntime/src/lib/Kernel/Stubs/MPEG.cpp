@@ -2330,7 +2330,7 @@ namespace ps2_stubs
         setReturnU32(ctx, getPlaybackState(mpegAddr).decodeMode);
     }
 
-    static void getMpegPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, bool mayCallNoData);
+    static void getMpegPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, bool mayCallNoData, bool drainRound = false);
 
     static bool findMpegNoDataCallbackUnlocked(uint32_t mpegAddr, MpegRegisteredCallback &out)
     {
@@ -2357,14 +2357,15 @@ namespace ps2_stubs
                                          R5900Context *ctx,
                                          PS2Runtime *runtime,
                                          uint32_t mpegAddr,
-                                         const MpegRegisteredCallback &callback)
+                                         const MpegRegisteredCallback &callback,
+                                         bool drainRound = false)
     {
         if (callback.func == 0u || !runtime->hasFunction(callback.func))
         {
             return;
         }
 
-        const uint32_t cbDataAddr = runtime->guestMalloc(kMpegCallbackDataSize, 16u);
+        const uint32_t cbDataAddr = runtime->runtimeAlloc(kMpegCallbackDataSize, 16u);
         if (cbDataAddr == 0u)
         {
             static std::atomic<bool> s_allocFailureLogged{false};
@@ -2394,24 +2395,53 @@ namespace ps2_stubs
         SET_GPR_U32(&invocation.context, 29, 0u);
         SET_GPR_U32(&invocation.context, 31, 0u);
         invocation.context.pc = callback.func;
-        invocation.onComplete = [rdram, runtime, cbDataAddr](const R5900Context &callbackCtx, R5900Context &parent)
+        invocation.onComplete = [rdram, runtime, cbDataAddr, drainRound](const R5900Context &callbackCtx, R5900Context &parent)
         {
             const bool supplied = getRegU32(&callbackCtx, 2) != 0u;
             runtime->guestFree(cbDataAddr);
-            getMpegPicture(rdram, &parent, runtime, supplied);
+            // After a drain round the picture fetch itself has not run yet: run it in full.
+            getMpegPicture(rdram, &parent, runtime, drainRound ? true : supplied);
         };
         runtime->eeScheduler().invokeCurrent(std::move(invocation));
     }
 
     void sceMpegGetPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        getMpegPicture(rdram, ctx, runtime, true);
+        getMpegPicture(rdram, ctx, runtime, true, true);
     }
 
-    static void getMpegPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, bool mayCallNoData)
+    static void getMpegPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, bool mayCallNoData, bool drainRound)
     {
         const uint32_t mpegAddr = getRegU32(ctx, 4);
         const uint32_t imageAddr = getRegU32(ctx, 5);
+
+        // Drain round. Real libmpeg decodes from the bitstream the game hands it, and asks for
+        // more through the NoData callback all the time while it decodes. This HLE decodes
+        // ahead from the demuxed stream instead and only asked when its picture queue ran dry.
+        // A game that keeps its own input ring (filled by its video stream callback, emptied by
+        // its NoData callback) then saw the ring stay full: its stream callback refused data,
+        // the demux stalled, and the movie never reported its end because the game waits for
+        // that ring to empty. So every picture fetch that has a picture to give (or a stream
+        // that has ended) first lets the game's NoData callback run once.
+        if (drainRound && runtime)
+        {
+            MpegRegisteredCallback noData{};
+            bool callNoData = false;
+            {
+                std::lock_guard<std::mutex> drainLock(g_mpeg_stub_mutex);
+                const MpegPlaybackState &playback = getPlaybackState(mpegAddr);
+                callNoData = (!playback.decodedFrames.empty() || playback.streamEnded ||
+                              g_mpeg_stub_state.currentCdStreamEofSeen) &&
+                             !playback.decoderFailed &&
+                             findMpegNoDataCallbackUnlocked(mpegAddr, noData);
+            }
+            if (callNoData &&
+                !runtime->eeScheduler().hasInvocation(GuestInvocationKind::HleCall, kMpegNoDataInvocationTag))
+            {
+                // Does not return when the callback is invoked: the fetch continues from its onComplete.
+                invokeMpegNoDataCallback(rdram, ctx, runtime, mpegAddr, noData, true);
+            }
+        }
         uint32_t width = kStubMovieWidth;
         uint32_t height = kStubMovieHeight;
         uint32_t frameCount = 0u;

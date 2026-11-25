@@ -1332,6 +1332,91 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                 return true;
             }
 
+            // Channel 4 (toIPU). There is no IPU here: the libmpeg HLE decodes the stream on the
+            // host, so nothing ever consumed a toIPU transfer and CHCR.STR stayed set. A game that
+            // feeds the IPU from its own ring and waits for that ring to drain (it watches MADR,
+            // QWC or STR, or waits for the channel interrupt) then never finishes a movie. The
+            // data itself is not needed: consume the transfer at once, the way an idle IPU would
+            // have by the time the game looks, and report completion.
+            if (channelBase == 0x1000B400u)
+            {
+                const uint32_t mode = (value >> 2) & 0x3u;
+                if (mode == 0u)
+                {
+                    m_ioRegisters[channelBase + 0x10] = madr + qwc * 16u;
+                }
+                else if (mode == 1u)
+                {
+                    const bool tieEnabled = (value & (1u << 7)) != 0u;
+                    uint32_t tagAddr = m_ioRegisters[channelBase + 0x30];
+                    uint32_t dataEnd = madr;
+                    for (int tags = 0; tags < 4096; ++tags)
+                    {
+                        const bool tagInScratch = isScratchpad(tagAddr);
+                        uint32_t tagPhys = 0u;
+                        try
+                        {
+                            tagPhys = translateAddress(tagAddr);
+                        }
+                        catch (...)
+                        {
+                            break;
+                        }
+                        const uint8_t *tagBase = tagInScratch ? m_scratchpad : m_rdram;
+                        const uint32_t tagLimit = tagInScratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
+                        if (tagPhys + 16u > tagLimit)
+                        {
+                            break;
+                        }
+                        uint32_t tagLow = 0u;
+                        uint32_t tagHigh = 0u;
+                        std::memcpy(&tagLow, tagBase + tagPhys, sizeof(tagLow));
+                        std::memcpy(&tagHigh, tagBase + tagPhys + 4u, sizeof(tagHigh));
+                        const uint32_t tagQwc = tagLow & 0xFFFFu;
+                        const uint32_t id = (tagLow >> 28) & 0x7u;
+                        const uint32_t tagData = tagHigh & 0x7FFFFFFFu;
+                        const bool irq = (tagLow & 0x80000000u) != 0u;
+
+                        bool last = false;
+                        switch (id)
+                        {
+                        case 0u: // refe: data at ADDR, then end
+                            dataEnd = tagData + tagQwc * 16u;
+                            tagAddr += 16u;
+                            last = true;
+                            break;
+                        case 1u: // cnt: data follows the tag, next tag after the data
+                            dataEnd = tagAddr + 16u + tagQwc * 16u;
+                            tagAddr = dataEnd;
+                            break;
+                        case 2u: // next: data follows the tag, next tag at ADDR
+                            dataEnd = tagAddr + 16u + tagQwc * 16u;
+                            tagAddr = tagData;
+                            break;
+                        case 3u: // ref
+                        case 4u: // refs
+                            dataEnd = tagData + tagQwc * 16u;
+                            tagAddr += 16u;
+                            break;
+                        default: // call, ret, end: data follows the tag, then end
+                            dataEnd = tagAddr + 16u + tagQwc * 16u;
+                            tagAddr += 16u;
+                            last = true;
+                            break;
+                        }
+                        if (last || (irq && tieEnabled))
+                        {
+                            break;
+                        }
+                    }
+                    m_ioRegisters[channelBase + 0x10] = dataEnd;
+                    m_ioRegisters[channelBase + 0x30] = tagAddr;
+                }
+                m_ioRegisters[channelBase + 0x20] = 0u;
+                completeDmacChannel(channelBase, 4u);
+                return true;
+            }
+
             if ((channelBase == 0x1000A000u || channelBase == 0x10009000u || channelBase == 0x10008000u) && (m_gsVRAM || channelBase == 0x10008000u))
             {
                 auto enqueueTransfer = [&](uint32_t srcAddr, uint32_t qwCount)
