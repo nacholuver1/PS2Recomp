@@ -1590,9 +1590,17 @@ namespace ps2_stubs
                 return;
             }
 
-            const uint32_t cbDataAddr = runtime->guestMalloc(kMpegCallbackDataSize, 16u);
+            const uint32_t cbDataAddr = runtime->runtimeAlloc(kMpegCallbackDataSize, 16u);
             if (cbDataAddr == 0u)
             {
+                // A dropped stream callback stalls the movie with no other symptom: say so.
+                static uint32_t dropLogCount = 0;
+                if (dropLogCount < 8u)
+                {
+                    std::cerr << "[MPEG] stream callback dropped: no guest memory for its data block (type="
+                              << event.streamType << " func=0x" << std::hex << callback.func << std::dec << ")" << std::endl;
+                    ++dropLogCount;
+                }
                 return;
             }
             if (!writeMpegCallbackData(rdram, cbDataAddr, event))
@@ -2014,7 +2022,21 @@ namespace ps2_stubs
         mpegGuestWrite32(rdram, puVar4 + 0x8, a1_init);
         mpegGuestWrite32(rdram, puVar4 + 0xC, a1_init);
 
-        const uint32_t allocResult = runtime ? runtime->guestMalloc(0x600, 8u) : (uVar3 + 0x200u);
+        // One private block per work area, reused when the game creates a decoder over the same
+        // work area again (once per movie), so repeated creates do not use up the arena.
+        static std::mutex createBlockMutex;
+        static std::unordered_map<uint32_t, uint32_t> createBlockByWorkArea;
+        uint32_t allocResult = uVar3 + 0x200u;
+        if (runtime)
+        {
+            std::lock_guard<std::mutex> createLock(createBlockMutex);
+            uint32_t &block = createBlockByWorkArea[uVar3];
+            if (block == 0u)
+            {
+                block = runtime->runtimeAlloc(0x600, 8u);
+            }
+            allocResult = block;
+        }
         mpegGuestWrite32(rdram, uVar3 + 0x44, allocResult);
 
         // param_1[0..2] = 0; param_1[4..0xe] = 0xffffffff/0 as per decompilation

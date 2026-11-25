@@ -274,7 +274,11 @@ namespace ps2_syscalls
         }
         if (target->stack == 0u && target->stackSize != 0u)
         {
-            target->stack = runtime->guestMalloc(target->stackSize, 16u);
+            target->stack = runtime->runtimeAlloc(target->stackSize, 16u);
+            if (target->stack == 0u)
+            {
+                target->stack = runtime->guestMalloc(target->stackSize, 16u);
+            }
             if (target->stack == 0u)
             {
                 setReturnS32(ctx, KE_ERROR);

@@ -95,6 +95,10 @@ namespace
     constexpr uint32_t kGuestHeapDefaultAlignment = 16u;
     constexpr uint32_t kGuestHeapSafetyPad = 0x1000u;
     constexpr uint32_t kGuestHeapHardLimit = 0x01F00000u;
+    // Runtime-private arena (PS2Runtime::runtimeAlloc): the first 512 KB above the game heap limit.
+    // The async callback stacks keep the rest of that last megabyte.
+    constexpr uint32_t kRuntimeArenaBase = kGuestHeapHardLimit;
+    constexpr uint32_t kRuntimeArenaEnd = 0x01F80000u;
 
     constexpr uint32_t COP0_CAUSE_EXCCODE_MASK = 0x0000007Cu;
     constexpr uint32_t COP0_CAUSE_BD = 0x80000000u;
@@ -582,7 +586,11 @@ PS2Runtime::PS2Runtime()
     m_guestHeapLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
     m_guestHeapSuggestedBase = kGuestHeapDefaultBase;
     m_guestHeapConfigured = false;
-    m_asyncCallbackStackFloor = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
+    {
+        std::lock_guard<std::mutex> arenaLock(m_runtimeArenaMutex);
+        m_runtimeArenaBlocks.clear();
+    }
+    m_asyncCallbackStackFloor = std::min(kRuntimeArenaEnd, PS2_RAM_SIZE);
     m_asyncCallbackStackTop = PS2_RAM_SIZE;
 }
 
@@ -1055,7 +1063,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
     }
     {
         std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
-        const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
+        const uint32_t hardLimit = std::min(kRuntimeArenaEnd, PS2_RAM_SIZE);
         m_asyncCallbackStackFloor = std::min(std::max(hardLimit, suggestedHeapBase), PS2_RAM_SIZE);
         m_asyncCallbackStackTop = PS2_RAM_SIZE;
     }
@@ -2034,9 +2042,98 @@ uint32_t PS2Runtime::guestRealloc(uint32_t guestAddr, uint32_t newSize, uint32_t
     return newAddr;
 }
 
+uint32_t PS2Runtime::runtimeAlloc(uint32_t size, uint32_t alignment)
+{
+    if (size == 0u || size > kRuntimeArenaEnd - kRuntimeArenaBase)
+    {
+        return 0u;
+    }
+    if (alignment < 16u || (alignment & (alignment - 1u)) != 0u)
+    {
+        alignment = 16u;
+    }
+    const uint32_t allocSize = (size + 15u) & ~15u;
+
+    std::lock_guard<std::mutex> lock(m_runtimeArenaMutex);
+    if (m_runtimeArenaBlocks.empty())
+    {
+        m_runtimeArenaBlocks.push_back({kRuntimeArenaBase, kRuntimeArenaEnd - kRuntimeArenaBase, true});
+    }
+    for (size_t i = 0; i < m_runtimeArenaBlocks.size(); ++i)
+    {
+        const GuestHeapBlock block = m_runtimeArenaBlocks[i];
+        if (!block.free)
+        {
+            continue;
+        }
+        const uint64_t blockEnd = static_cast<uint64_t>(block.addr) + block.size;
+        const uint64_t start = (static_cast<uint64_t>(block.addr) + alignment - 1u) & ~static_cast<uint64_t>(alignment - 1u);
+        const uint64_t end = start + allocSize;
+        if (end > blockEnd)
+        {
+            continue;
+        }
+        std::vector<GuestHeapBlock> parts;
+        if (start > block.addr)
+        {
+            parts.push_back({block.addr, static_cast<uint32_t>(start - block.addr), true});
+        }
+        parts.push_back({static_cast<uint32_t>(start), allocSize, false});
+        if (end < blockEnd)
+        {
+            parts.push_back({static_cast<uint32_t>(end), static_cast<uint32_t>(blockEnd - end), true});
+        }
+        m_runtimeArenaBlocks.erase(m_runtimeArenaBlocks.begin() + static_cast<std::ptrdiff_t>(i));
+        m_runtimeArenaBlocks.insert(m_runtimeArenaBlocks.begin() + static_cast<std::ptrdiff_t>(i), parts.begin(), parts.end());
+        return static_cast<uint32_t>(start);
+    }
+
+    static uint32_t exhaustedLogCount = 0;
+    if (exhaustedLogCount < 8u)
+    {
+        std::cerr << "[runtime] private guest arena exhausted (request " << size << " bytes)" << std::endl;
+        ++exhaustedLogCount;
+    }
+    return 0u;
+}
+
+bool PS2Runtime::runtimeFree(uint32_t guestAddr)
+{
+    const uint32_t address = guestAddr & PS2_RAM_MASK;
+    if (address < kRuntimeArenaBase || address >= kRuntimeArenaEnd)
+    {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(m_runtimeArenaMutex);
+    for (size_t i = 0; i < m_runtimeArenaBlocks.size(); ++i)
+    {
+        if (m_runtimeArenaBlocks[i].free || m_runtimeArenaBlocks[i].addr != address)
+        {
+            continue;
+        }
+        m_runtimeArenaBlocks[i].free = true;
+        if (i + 1u < m_runtimeArenaBlocks.size() && m_runtimeArenaBlocks[i + 1u].free)
+        {
+            m_runtimeArenaBlocks[i].size += m_runtimeArenaBlocks[i + 1u].size;
+            m_runtimeArenaBlocks.erase(m_runtimeArenaBlocks.begin() + static_cast<std::ptrdiff_t>(i + 1u));
+        }
+        if (i > 0u && m_runtimeArenaBlocks[i - 1u].free)
+        {
+            m_runtimeArenaBlocks[i - 1u].size += m_runtimeArenaBlocks[i].size;
+            m_runtimeArenaBlocks.erase(m_runtimeArenaBlocks.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+        break;
+    }
+    return true; // the address belongs to the arena, whether or not a live block matched
+}
+
 void PS2Runtime::guestFree(uint32_t guestAddr)
 {
     if (guestAddr == 0u)
+    {
+        return;
+    }
+    if (runtimeFree(guestAddr))
     {
         return;
     }

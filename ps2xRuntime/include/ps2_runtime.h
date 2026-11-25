@@ -378,6 +378,10 @@ public:
     void clearLLBit(R5900Context *ctx);
     void configureGuestHeap(uint32_t guestBase, uint32_t guestLimit = PS2_RAM_SIZE);
     uint32_t guestMalloc(uint32_t size, uint32_t alignment = 16u);
+    // Runtime-private guest memory: blocks the runtime itself needs in guest RAM (callback data,
+    // HLE packets, default thread stacks). They come from an arena above the game heap limit, so
+    // they neither depend on nor disturb the heap the game allocates from. Free with guestFree.
+    uint32_t runtimeAlloc(uint32_t size, uint32_t alignment = 16u);
     uint32_t guestCalloc(uint32_t count, uint32_t size, uint32_t alignment = 16u);
     uint32_t guestRealloc(uint32_t guestAddr, uint32_t newSize, uint32_t alignment = 16u);
     void guestFree(uint32_t guestAddr);
@@ -511,6 +515,9 @@ private:
     mutable std::mutex m_guestHeapMutex;
     mutable std::mutex m_asyncCallbackStackMutex;
     std::vector<GuestHeapBlock> m_guestHeapBlocks;
+    std::mutex m_runtimeArenaMutex;
+    std::vector<GuestHeapBlock> m_runtimeArenaBlocks; // sorted by address, covers the whole arena
+    bool runtimeFree(uint32_t guestAddr);
     uint32_t m_guestHeapBase = 0x00100000u;
     uint32_t m_guestHeapEnd = 0x00100000u;
     uint32_t m_guestHeapLimit = PS2_RAM_SIZE;
