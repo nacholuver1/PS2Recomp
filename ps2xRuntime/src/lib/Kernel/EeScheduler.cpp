@@ -407,14 +407,60 @@ void EeScheduler::accountCycles(uint32_t cycles) noexcept
 
 void EeScheduler::advanceGuestCycles(uint32_t cycles) noexcept
 {
-    const uint64_t elapsed = std::max<uint64_t>(1u, cycles);
+    uint64_t elapsed = std::max<uint64_t>(1u, cycles);
     m_eeCycle += elapsed;
+    m_hostCatchUpCheckCycles += elapsed;
+    if (m_hostCatchUpCheckCycles >= kHostCatchUpCheckCycles)
+    {
+        m_hostCatchUpCheckCycles = 0u;
+        elapsed += catchUpToHostTime();
+    }
     m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
     m_iopPendingEeCycles += elapsed;
     if (m_pendingEeTimerInterrupts != 0u)
     {
         m_checkpointPending.store(true, std::memory_order_release);
     }
+}
+
+// Host-time catch-up. Cycles are only accounted at checkpoints (8 per guest dispatch, 32 per
+// backward branch), so code that is cheap in that model but costly on the host (syscalls, thread
+// switches, yield loops) makes accounted guest time run far behind real time, and every
+// cycle-gated event (VBlank, alarms, timers) with it: a game whose threads yield in a loop until
+// the next VBlank saw 5 VBlanks per second. When the next scheduled event is already due on the
+// host clock, the guest is behind real time: jump the EE clock to that event. The caller passes
+// the skipped cycles through the same path as accounted ones (EE timers and the IOP advance by
+// the same amount), so all time sources stay consistent; only the idle spin that would have
+// burned those cycles is skipped. When the host is fast enough the cycle deadline is reached
+// first and nothing changes. Returns the cycles skipped.
+uint64_t EeScheduler::catchUpToHostTime() noexcept
+{
+    if (!m_hostTimeCatchUp.load(std::memory_order_relaxed))
+    {
+        return 0u;
+    }
+    // The pair is written under m_eventMutex (updateNextDeadline); read it under the same mutex
+    // so a cycle is never paired with another event's host deadline. try_lock: when a poster
+    // holds the mutex this check is skipped until the next quantum.
+    uint64_t nextCycle = 0u;
+    int64_t nextHost = 0;
+    {
+        std::unique_lock<std::mutex> pairLock(m_eventMutex, std::try_to_lock);
+        if (pairLock.owns_lock())
+        {
+            nextCycle = m_nextDeadlineCycle.load(std::memory_order_relaxed);
+            nextHost = m_nextDeadlineHostTicks.load(std::memory_order_relaxed);
+        }
+    }
+    if (nextCycle == 0u || nextHost == 0 || m_eeCycle >= nextCycle ||
+        std::chrono::steady_clock::now().time_since_epoch().count() < nextHost)
+    {
+        return 0u;
+    }
+    const uint64_t skipped = nextCycle - m_eeCycle;
+    m_eeCycle = nextCycle;
+    m_hostCatchUpCycles.fetch_add(skipped, std::memory_order_relaxed);
+    return skipped;
 }
 
 void EeScheduler::flushIopCycles() noexcept
@@ -2112,6 +2158,7 @@ void EeScheduler::updateNextDeadline()
 {
     if (m_deadlines.empty())
     {
+        m_nextDeadlineHostTicks.store(0, std::memory_order_release);
         m_nextDeadlineCycle.store(0u, std::memory_order_release);
         return;
     }
@@ -2124,6 +2171,7 @@ void EeScheduler::updateNextDeadline()
                                          }
                                          return left.sequence < right.sequence;
                                      });
+    m_nextDeadlineHostTicks.store(it->hostDeadline.time_since_epoch().count(), std::memory_order_release);
     m_nextDeadlineCycle.store(it->deadlineCycle, std::memory_order_release);
 }
 

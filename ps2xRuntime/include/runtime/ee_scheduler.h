@@ -285,6 +285,9 @@ public:
     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
     // Advances EE time and runs the IOP up to it immediately.
     void accountCycles(uint32_t cycles) noexcept;
+    // Host-time catch-up (default on): see catchUpToHostTime. Off = events wait for accounted cycles only.
+    void setHostTimeCatchUp(bool enabled) noexcept { m_hostTimeCatchUp.store(enabled, std::memory_order_relaxed); }
+    [[nodiscard]] uint64_t hostTimeCatchUpCycles() const noexcept { return m_hostCatchUpCycles.load(std::memory_order_relaxed); }
     [[nodiscard]] bool isExecutingGuest() const noexcept;
 
     // Kernel object API. All calls except postEvent/requestStop execute on the
@@ -376,6 +379,7 @@ private:
 
     void assertExecutor() const;
     void advanceGuestCycles(uint32_t cycles) noexcept;
+    uint64_t catchUpToHostTime() noexcept;
     void flushIopCycles() noexcept;
     [[nodiscard]] int allocateThreadId();
     GuestThread &acquireInvocationThread();
@@ -434,6 +438,8 @@ private:
     uint32_t m_pendingEeTimerInterrupts = 0;
     uint64_t m_eeCycle = 0;
     uint64_t m_iopPendingEeCycles = 0;
+    static constexpr uint64_t kHostCatchUpCheckCycles = 4096ull;
+    uint64_t m_hostCatchUpCheckCycles = 0;
     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
     std::thread::id m_executorThread{};
     std::atomic<bool> m_running{false};
@@ -457,6 +463,10 @@ private:
     uint32_t m_gsVSyncCallbackSp = 0;
     std::unordered_map<uint64_t, uint32_t> m_invocationStackTops;
     std::atomic<uint64_t> m_nextDeadlineCycle{0};
+    // Host deadline (steady_clock ticks) of the event m_nextDeadlineCycle belongs to; 0 = none.
+    std::atomic<int64_t> m_nextDeadlineHostTicks{0};
+    std::atomic<bool> m_hostTimeCatchUp{true};
+    std::atomic<uint64_t> m_hostCatchUpCycles{0};
 
     mutable std::mutex m_snapshotMutex;
     EeKernelSnapshot m_snapshot;
