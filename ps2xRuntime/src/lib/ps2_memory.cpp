@@ -1332,8 +1332,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                 return true;
             }
 
-            // Channel 4 (toIPU). There is no IPU here: the libmpeg HLE decodes the stream on the
-            // host, so nothing ever consumed a toIPU transfer and CHCR.STR stayed set. A game that
+            // Channel 4 (toIPU) while the libmpeg HLE decodes the stream on the host: nothing
+            // drives the IPU, so the transfer would never be consumed and CHCR.STR would stay set
+            // (tryStartIpuDma leaves the channel to us in that case). A game that
             // feeds the IPU from its own ring and waits for that ring to drain (it watches MADR,
             // QWC or STR, or waits for the channel interrupt) then never finishes a movie. The
             // data itself is not needed: consume the transfer at once, the way an idle IPU would
@@ -1927,6 +1928,8 @@ bool PS2Memory::tryStartIpuDma(uint32_t channelBase, uint32_t chcr)
     }
     if (channelBase != kToIpu)
         return false;
+    if (m_hostDecoderOwnsToIpu.load(std::memory_order_relaxed))
+        return false; // the libmpeg HLE is decoding: writeIORegister drains the transfer
 
     // The channel stays live: the IPU pulls quadwords as its FIFO drains (see pullToIpu).
     m_toIpuLastTag = false;
