@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <string>
 
 namespace ps2x::iop::detail
 {
@@ -87,6 +88,8 @@ namespace ps2x::iop::detail
         // ready so the regular import reports the error).
         [[nodiscard]] bool eventFlagReady(int id, uint32_t bits, uint32_t mode) const;
         [[nodiscard]] bool semaphoreReady(int id) const;
+        // Diagnostics: every thread with its state and wait, and every event flag's bits, on one line.
+        [[nodiscard]] std::string describe() const;
 
     private:
         struct Semaphore

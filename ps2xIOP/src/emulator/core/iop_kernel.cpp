@@ -4,6 +4,7 @@
 #include "../iop_emulator_const.h"
 
 #include <algorithm>
+#include <sstream>
 
 namespace ps2x::iop::detail
 {
@@ -471,6 +472,21 @@ namespace ps2x::iop::detail
             best->state = IopThreadState::Ready;
             best->waitId = 0;
         }
+    }
+
+    std::string IopKernel::describe() const
+    {
+        std::ostringstream o;
+        o << std::hex;
+        for (const auto &[id, t] : m_threads)
+            o << " | thread " << std::dec << id << std::hex << " state=" << static_cast<int>(t.state) << " entry=0x" << t.entry
+              << " pc=0x" << t.cpu.pc << " ra=0x" << t.cpu.gpr[31] << " prio=0x" << t.priority << " wait=" << std::dec
+              << t.waitId << std::hex << " bits=0x" << t.waitBits;
+        for (const auto &[id, e] : m_eventFlags)
+            o << " | flag " << std::dec << id << std::hex << "=0x" << e.bits;
+        for (const auto &[id, s] : m_semaphores)
+            o << " | sema " << std::dec << id << "=" << s.current << "/" << s.maximum;
+        return o.str();
     }
 
     bool IopKernel::eventFlagReady(int id, uint32_t bits, uint32_t mode) const

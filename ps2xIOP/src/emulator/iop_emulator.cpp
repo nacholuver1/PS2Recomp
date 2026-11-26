@@ -19,6 +19,9 @@
 #include "iop_emulator_const.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <iostream>
 #include <functional>
 #include <cctype>
 #include <map>
@@ -266,6 +269,48 @@ namespace ps2x::iop::detail
             {
                 cpu.gpr[2] = value;
             };
+
+            // Diagnostic: PS2X_IOP_TRACE_IMPORTS=lo-hi (hex guest PCs) logs every import called from
+            // that range, e.g. one IRX module's code (PS2X_IOP_TRACE_LIMIT lines, default 100000).
+            {
+                static const auto range = []()
+                {
+                    std::pair<uint32_t, uint32_t> r{1u, 0u};
+                    if (const char *v = std::getenv("PS2X_IOP_TRACE_IMPORTS"))
+                    {
+                        char *end = nullptr;
+                        r.first = static_cast<uint32_t>(std::strtoul(v, &end, 16));
+                        if (end && *end == '-')
+                            r.second = static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 16));
+                    }
+                    return r;
+                }();
+                static const uint64_t limit = []()
+                {
+                    const char *v = std::getenv("PS2X_IOP_TRACE_LIMIT");
+                    return v ? std::strtoull(v, nullptr, 10) : 100000ull;
+                }();
+                static const uint64_t from = []()
+                {
+                    const char *v = std::getenv("PS2X_IOP_TRACE_FROM"); // IOP cycle to start at
+                    return v ? std::strtoull(v, nullptr, 10) : 0ull;
+                }();
+                static uint64_t traced = 0u;
+                static const std::string onlyLib = []()
+                {
+                    const char *v = std::getenv("PS2X_IOP_TRACE_LIB"); // only this import library
+                    return std::string(v ? v : "");
+                }();
+                if (cpu.gpr[31] >= range.first && cpu.gpr[31] <= range.second && totalCycles >= from && traced < limit &&
+                    (onlyLib.empty() || iequals(call.library, onlyLib)))
+                {
+                    ++traced;
+                    std::cerr << "[iop:import] " << call.library << "#" << call.ordinal << " ra=0x" << std::hex
+                              << cpu.gpr[31] << " a0=0x" << cpu.gpr[4] << " a1=0x" << cpu.gpr[5] << " a2=0x"
+                              << cpu.gpr[6] << " a3=0x" << cpu.gpr[7] << std::dec << " thread="
+                              << (kernel.inThread() ? 1 : 0) << " cyc=" << totalCycles << std::endl;
+                }
+            }
 
             if (iequals(call.library, "sysmem") && sysmem.dispatchImport(call.ordinal, cpu))
                 return ImportDisposition::Handled;
@@ -672,9 +717,50 @@ namespace ps2x::iop::detail
 
             // The waiting handler's instruction budget must not be spent by the code that runs meanwhile.
             const uint64_t instructionsBefore = totalInstructions;
+            const uint64_t started = totalCycles;
             const uint64_t giveUp = totalCycles + kGiveUpCycles;
+            // Diagnostic: waits that nest, run long (every 250 ms of IOP time) or give up are reported
+            // (rate-limited), so a stall inside an RPC handler shows which wait it is, and the first
+            // three give-ups list every IOP thread, event flag, semaphore and timer. A handler that
+            // keeps giving up usually waits for an interrupt that never comes; look at what should
+            // raise it (Kessen II: the sound driver's stream refill waited for an SPU2 IRQ while its
+            // voices looped on damaged stream data).
+            static thread_local uint32_t s_depth = 0u;
+            static std::atomic<uint32_t> s_reports{0u};
+            const uint32_t depth = ++s_depth;
+            const uint32_t waitId = cpu.gpr[4];
+            auto report = [&](const char *what)
+            {
+                const uint32_t n = s_reports.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                if (n <= 64u || (n % 256u) == 0u)
+                    std::cerr << "[iop:wait] #" << n << " " << what << " " << library << "#" << ordinal << " id=" << waitId
+                              << " a1=0x" << std::hex << cpu.gpr[5] << " a2=0x" << cpu.gpr[6] << " pc=0x" << cpu.pc << std::dec
+                              << " depth=" << depth << " elapsed_us=" << (totalCycles - started) * 1'000'000ull / kIopClockHz
+                              << " ready=" << (ready() ? 1 : 0) << std::endl;
+            };
+            if (depth > 1u)
+                report("nested");
+            uint64_t nextNote = started + kIopClockHz / 4u;
             while (!ready() && totalCycles < giveUp)
+            {
                 runCycles(wakeCycle != 0u ? std::min(kSliceCycles, std::max<uint64_t>(wakeCycle - totalCycles, 1u)) : kSliceCycles);
+                if (wakeCycle == 0u && totalCycles >= nextNote)
+                {
+                    report("still waiting");
+                    nextNote += kIopClockHz / 4u;
+                }
+            }
+            if (!ready())
+            {
+                report("gave up");
+                static std::atomic<uint32_t> s_dumps{0u};
+                if (s_dumps.fetch_add(1u, std::memory_order_relaxed) < 3u)
+                {
+                    std::cerr << "[iop:wait] state at give-up:" << kernel.describe() << std::endl;
+                    std::cerr << "[iop:wait] timers at give-up: " << timrman.describe(totalCycles) << std::endl;
+                }
+            }
+            --s_depth;
             totalInstructions = instructionsBefore;
         }
 

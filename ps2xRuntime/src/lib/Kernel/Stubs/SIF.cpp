@@ -729,6 +729,52 @@ namespace ps2_stubs
                     ok = false;
                     break;
                 }
+                // Diagnostic: PS2X_SIF_ADPCM_CHECK=lo-hi (hex IOP addresses). Transfers into that
+                // range are checked as SPU2 ADPCM (16-byte blocks: filter 0..4, flags 0..7), to tell
+                // stream data that is already wrong on the EE from data damaged later.
+                {
+                    static const auto range = []()
+                    {
+                        std::pair<uint32_t, uint32_t> r{1u, 0u};
+                        if (const char *v = std::getenv("PS2X_SIF_ADPCM_CHECK"))
+                        {
+                            char *end = nullptr;
+                            r.first = static_cast<uint32_t>(std::strtoul(v, &end, 16));
+                            if (end && *end == '-')
+                                r.second = static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 16));
+                        }
+                        return r;
+                    }();
+                    static uint32_t s_lines = 0u;
+                    const uint32_t dst = static_cast<uint32_t>(xfer.dest) & 0x1FFFFFu;
+                    if (dst >= range.first && dst < range.second && s_lines < 400u)
+                    {
+                        ++s_lines;
+                        uint32_t bad = 0u;
+                        uint32_t firstBad = 0xFFFFFFFFu;
+                        const uint32_t skew = (16u - ((dst - range.first) & 15u)) & 15u; // block grid of the buffer
+                        for (uint32_t o = skew; o + 16u <= sizeBytes; o += 16u)
+                        {
+                            if ((payload[o] >> 4u) > 4u || payload[o + 1u] > 7u)
+                            {
+                                if (bad++ == 0u)
+                                    firstBad = o;
+                            }
+                        }
+                        std::cerr << "[sif:adpcm] src=0x" << std::hex << xfer.src << " dst=0x" << dst << " size=0x" << sizeBytes
+                                  << " bad_blocks=" << std::dec << bad << "/" << (sizeBytes - skew) / 16u;
+                        if (bad != 0u)
+                        {
+                            std::cerr << " first_bad_at=0x" << std::hex << firstBad << " bytes=";
+                            for (uint32_t b = 0; b < 16u; ++b)
+                                std::cerr << (b ? " " : "") << static_cast<uint32_t>(payload[firstBad + b]);
+                            std::cerr << " last16=";
+                            for (uint32_t b = sizeBytes - 16u; b < sizeBytes; ++b)
+                                std::cerr << static_cast<uint32_t>(payload[b]) << " ";
+                        }
+                        std::cerr << std::dec << std::endl;
+                    }
+                }
                 if (runtime)
                 {
                     PS2IopTransport::notifyTransfer(runtime, rdram, {

@@ -2,6 +2,24 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
+#include <iostream>
+
+namespace
+{
+    // Diagnostic: PS2X_SPU2_IRQ_LOG=1 logs IRQ address/enable writes, raised IRQs and voice loop
+    // jumps (first 4000 lines).
+    bool spu2IrqLog()
+    {
+        static const bool on = []()
+        {
+            const char *v = std::getenv("PS2X_SPU2_IRQ_LOG");
+            return v && v[0] == '1';
+        }();
+        static uint32_t lines = 0u;
+        return on && lines++ < 4000u;
+    }
+}
 
 namespace ps2x::iop::detail
 {
@@ -292,18 +310,26 @@ namespace ps2x::iop::detail
         switch (reg)
         {
         case kRegAttr:
+        {
+            const bool irqEnableChanged = ((core.attr ^ value) & kAttrIrqEnable) != 0u;
             core.attr = value;
             // libsd resets a core by clearing ATTR and then waits for STATX to read idle.
             if ((value & kAttrCoreEnable) == 0u)
                 core.statx = 0u;
             if ((value & kAttrIrqEnable) == 0u)
                 m_irqInfo = static_cast<uint16_t>(m_irqInfo & ~(4u << coreIndex));
+            if (irqEnableChanged && spu2IrqLog())
+                std::cerr << "[spu2:irq] core" << coreIndex << " ATTR=0x" << std::hex << value << " irqEnable="
+                          << ((value & kAttrIrqEnable) != 0u) << " irqa=0x" << core.irqAddress << std::dec << std::endl;
             break;
+        }
         case kRegIrqaHi:
             core.irqAddress = combineAddress(value, static_cast<uint16_t>(core.irqAddress));
             break;
         case kRegIrqaLo:
             core.irqAddress = combineAddress(static_cast<uint16_t>(core.irqAddress >> 16u), value);
+            if (spu2IrqLog())
+                std::cerr << "[spu2:irq] core" << coreIndex << " IRQA=0x" << std::hex << core.irqAddress << std::dec << std::endl;
             break;
         case kRegKonLo:
             keyOn(core, value);
@@ -388,6 +414,9 @@ namespace ps2x::iop::detail
             return;
         m_irqInfo = static_cast<uint16_t>(m_irqInfo | (4u << coreIndex));
         m_events |= EventIrq;
+        if (spu2IrqLog())
+            std::cerr << "[spu2:irq] core" << coreIndex << " IRQ raised: irqa=0x" << std::hex << core.irqAddress
+                      << " access=0x" << start << "+" << std::dec << count << std::endl;
     }
 
     void IopSpu2::checkIrqAll(uint32_t start, uint32_t count)
@@ -406,6 +435,10 @@ namespace ps2x::iop::detail
             {
                 core.endFlags |= 1u << voiceIndex;
                 voice.nextAddress = voice.loopAddress;
+                if (coreIndex == 1u && voiceIndex >= 20u && spu2IrqLog())
+                    std::cerr << "[spu2:irq] core1 voice" << voiceIndex << " loop end at 0x" << std::hex << voice.blockAddress
+                              << " -> 0x" << voice.loopAddress << " flags=0x" << static_cast<uint32_t>(voice.blockFlags)
+                              << " custom=" << voice.customLoop << std::dec << std::endl;
                 if ((voice.blockFlags & kFlagLoopRepeat) == 0u)
                 {
                     // End without repeat: the voice is silenced at once, not released.
@@ -537,6 +570,14 @@ namespace ps2x::iop::detail
                 std::memcpy(&m_ram[address], iop + i * 2u, 2u);
             else
                 std::memcpy(iop + i * 2u, &m_ram[address], 2u);
+        }
+        // Diagnostic: DMA writes that cover core 1's stream buffers (0x2800-0x3810 halfwords).
+        if (toSpu && core.transferAddress < 0x3810u && core.transferAddress + words > 0x2800u && spu2IrqLog())
+        {
+            const uint32_t last = (core.transferAddress + words - 8u) & kRamMask;
+            std::cerr << "[spu2:irq] dma core" << coreIndex << " madr=0x" << std::hex << madr << " spu=0x" << core.transferAddress
+                      << "+" << words << " first_hdr=0x" << (m_ram[core.transferAddress & kRamMask] >> 8u) << " last_block=0x"
+                      << last << " last_hdr=0x" << (m_ram[last] >> 8u) << std::dec << std::endl;
         }
         checkIrqAll(core.transferAddress, words);
         core.transferAddress = (core.transferAddress + words) & kRamMask;

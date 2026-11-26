@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <iostream>
+#include <sstream>
 
 namespace ps2x::iop::detail
 {
@@ -451,6 +453,12 @@ namespace ps2x::iop::detail
                 continue;
             if (result == 0u)
             {
+                // Diagnostic: a handler returning 0 stops its timer for good; say so (first 16 times).
+                static uint32_t s_stops = 0u;
+                if (s_stops++ < 16u)
+                    std::cerr << "[iop:timer] handler 0x" << std::hex << callback.function << " returned 0 at cycle "
+                              << std::dec << currentCycle << ": timer 0x" << std::hex << timer.address << std::dec
+                              << " stopped" << std::endl;
                 stop(timer, currentCycle);
                 continue;
             }
@@ -461,6 +469,22 @@ namespace ps2x::iop::detail
             schedule(timer, currentCycle);
         }
 
+    }
+
+    std::string IopTimrman::describe(uint64_t currentCycle) const
+    {
+        std::ostringstream o;
+        o << "now=" << currentCycle << " servicing=" << (m_servicing ? 1 : 0);
+        for (const Timer &t : m_timers)
+        {
+            if (t.users == 0u && !t.running)
+                continue;
+            o << " | timer 0x" << std::hex << t.address << " running=" << std::dec << (t.running ? 1 : 0)
+              << " compare=0x" << std::hex << t.compare << " handler=0x" << t.compareCallback.function << std::dec
+              << " compareCycle=" << (t.compareCycle == UINT64_MAX ? -1.0 : static_cast<double>(t.compareCycle))
+              << " overflowCycle=" << (t.overflowCycle == UINT64_MAX ? -1.0 : static_cast<double>(t.overflowCycle));
+        }
+        return o.str();
     }
 
     uint64_t IopTimrman::nextEventCycle(uint64_t fallback) const noexcept

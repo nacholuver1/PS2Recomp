@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace ps2x::iop::detail
 {
@@ -17,6 +18,8 @@ namespace ps2x::iop::detail
         [[nodiscard]] bool dispatchImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle);
         void serviceDue(uint64_t currentCycle, IopGuestExecutor &executor);
         [[nodiscard]] uint64_t nextEventCycle(uint64_t fallback) const noexcept;
+        // Diagnostics: the allocated timers on one line.
+        [[nodiscard]] std::string describe(uint64_t currentCycle) const;
 
     private:
         struct Callback
