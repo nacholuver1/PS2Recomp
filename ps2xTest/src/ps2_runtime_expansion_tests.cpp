@@ -417,6 +417,7 @@ namespace
     constexpr uint32_t kMpegSyncNoDataPc = 0x00125090u;
     constexpr uint32_t kMpegSyncStreamPc = 0x001250A0u;
     constexpr uint32_t kMpegSyncOutsideMainPc = 0x001250B0u;
+    constexpr uint32_t kMpegSyncOutsideAfterPc = 0x001250B8u;
     // Above the guest heap hard limit so guestMalloc'd callback data never lands here.
     constexpr uint32_t kMpegSyncCounterAddr = 0x01F80000u;
     constexpr uint32_t kMpegSyncPacketBase = 0x01F81000u;
@@ -469,6 +470,7 @@ namespace
         }
         const uint32_t counterAddr = ::getRegU32(ctx, 6);
         Ps2FastWrite32(rdram, counterAddr, Ps2FastRead32(rdram, counterAddr) + 1u);
+        setRegU32(*ctx, 2, 1u); // took the data
         ctx->pc = 0u;
         if (gMpegSyncStopOnStream.load(std::memory_order_acquire))
         {
@@ -498,12 +500,19 @@ namespace
         callMpegSyncDemux(rdram, ctx, runtime, mpegAddr, filled);
     }
 
+    // The demux call unwinds to run the stream callback, so its caller continues at the next pc.
     void testMpegSyncOutsideMain(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        ctx->pc = 0u;
+        ctx->pc = kMpegSyncOutsideAfterPc;
         callMpegSyncDemux(rdram, ctx, runtime, kMpegNoDataHandle, 0u);
+    }
+
+    void testMpegSyncOutsideAfter(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
         gMpegSyncOutsideResult.store(getRegS32(*ctx, 2), std::memory_order_release);
         gMpegSyncOutsideCounter.store(Ps2FastRead32(rdram, kMpegSyncCounterAddr), std::memory_order_release);
+        ctx->pc = 0u;
+        runtime->requestStop();
     }
 
     void prepareMpegSyncStreamCallback(PS2Runtime &runtime, std::vector<uint8_t> &rdram, bool stopOnStream)
@@ -564,6 +573,7 @@ namespace
         std::memcpy(&dataAddr, rdram + ::getRegU32(ctx, 5) + 0x08u, sizeof(dataAddr));
         gMpegManyStreamDataAddrs.push_back(dataAddr);
         gMpegManyStreamSps.push_back(::getRegU32(ctx, 29));
+        setRegU32(*ctx, 2, 1u); // took the data
         ctx->pc = 0u;
     }
 
@@ -608,6 +618,58 @@ namespace
         ps2_stubs::sceMpegAddStrCallback(rdram.data(), &addCtx, &runtime);
     }
 
+    // A stream callback that refuses one packet once (a full buffer on the game side).
+    constexpr uint32_t kMpegRefuseMainPc = 0x001250E0u;
+    constexpr uint32_t kMpegRefuseSecondPc = 0x001250E8u;
+    constexpr uint32_t kMpegRefuseDonePc = 0x001250F0u;
+    constexpr uint32_t kMpegRefuseStreamPc = 0x001250F8u;
+    constexpr uint32_t kMpegRefusePacketCount = 4u;
+    std::vector<uint32_t> gMpegRefuseDataAddrs;
+    std::atomic<int32_t> gMpegRefuseFirstResult{-999};
+    std::atomic<int32_t> gMpegRefuseSecondResult{-999};
+
+    void testMpegRefuseStreamCallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
+    {
+        uint32_t dataAddr = 0u;
+        std::memcpy(&dataAddr, rdram + ::getRegU32(ctx, 5) + 0x08u, sizeof(dataAddr));
+        const uint32_t answer = gMpegRefuseDataAddrs.size() == 2u ? 0u : 1u; // the third call says no
+        gMpegRefuseDataAddrs.push_back(dataAddr);
+        setRegU32(*ctx, 2, answer);
+        ctx->pc = 0u;
+    }
+
+    void callMpegRefuseDemux(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t skipBytes)
+    {
+        const uint32_t total = gMpegManyPacketSize.load(std::memory_order_acquire) * kMpegRefusePacketCount;
+        setRegU32(*ctx, 4, kMpegNoDataHandle);
+        setRegU32(*ctx, 5, kMpegManyPacketBase + skipBytes);
+        setRegU32(*ctx, 6, total - skipBytes);
+        setRegU32(*ctx, 7, kMpegManyPacketBase);
+        setRegU32(*ctx, 8, total);
+        ps2_stubs::sceMpegDemuxPssRing(rdram, ctx, runtime);
+    }
+
+    void testMpegRefuseMain(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ctx->pc = kMpegRefuseSecondPc;
+        callMpegRefuseDemux(rdram, ctx, runtime, 0u);
+    }
+
+    void testMpegRefuseSecond(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const int32_t first = getRegS32(*ctx, 2);
+        gMpegRefuseFirstResult.store(first, std::memory_order_release);
+        ctx->pc = kMpegRefuseDonePc;
+        callMpegRefuseDemux(rdram, ctx, runtime, first > 0 ? static_cast<uint32_t>(first) : 0u);
+    }
+
+    void testMpegRefuseDone(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        gMpegRefuseSecondResult.store(getRegS32(*ctx, 2), std::memory_order_release);
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
     void testRecordMpegStreamCallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         if (!rdram || !ctx)
@@ -629,6 +691,7 @@ namespace
         gMpegStreamCallbackLen.store(len, std::memory_order_release);
         gMpegStreamCallbackUserData.store(::getRegU32(ctx, 6), std::memory_order_release);
         gMpegStreamCallbackCount.fetch_add(1u, std::memory_order_acq_rel);
+        setRegU32(*ctx, 2, 1u); // took the data
         ctx->pc = 0u;
         runtime->requestStop();
     }
@@ -1270,14 +1333,15 @@ void register_ps2_runtime_expansion_tests()
                      "every stream callback from one demux should run on the same stack");
         });
 
-        tc.Run("sceMpegDemuxPssRing still queues stream callbacks outside NoData", [](TestCase &t)
+        tc.Run("sceMpegDemuxPssRing runs stream callbacks before it returns outside NoData too", [](TestCase &t)
         {
             PS2Runtime runtime;
             std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
             ps2_stubs::resetMpegStubState();
             ps2_stubs::notifyMpegCdStreamStart();
-            prepareMpegSyncStreamCallback(runtime, rdram, true);
+            prepareMpegSyncStreamCallback(runtime, rdram, false);
             runtime.registerFunction(kMpegSyncOutsideMainPc, testMpegSyncOutsideMain);
+            runtime.registerFunction(kMpegSyncOutsideAfterPc, testMpegSyncOutsideAfter);
             gMpegSyncOutsideCounter.store(~0u, std::memory_order_release);
             gMpegSyncOutsideResult.store(-999, std::memory_order_release);
 
@@ -1289,10 +1353,53 @@ void register_ps2_runtime_expansion_tests()
             t.Equals(gMpegSyncOutsideResult.load(std::memory_order_acquire),
                      static_cast<int32_t>(gMpegSyncPacketSize.load(std::memory_order_acquire)),
                      "demux should return to its caller with the consumed byte count");
-            t.Equals(gMpegSyncOutsideCounter.load(std::memory_order_acquire), 0u,
-                     "outside NoData the stream callback should not have run before demux returns");
+            t.Equals(gMpegSyncOutsideCounter.load(std::memory_order_acquire), 1u,
+                     "the stream callback should have run before demux returns, as libmpeg calls it");
             t.Equals(gMpegSyncStreamCalls.load(std::memory_order_acquire), 1u,
-                     "the queued stream callback should still run afterwards");
+                     "the stream callback should run exactly once");
+        });
+
+        tc.Run("sceMpegDemuxPssRing hands a packet back when its stream callback refuses it", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+            ps2_stubs::resetMpegStubState();
+            ps2_stubs::notifyMpegCdStreamStart();
+            runtime.registerFunction(kMpegRefuseMainPc, testMpegRefuseMain);
+            runtime.registerFunction(kMpegRefuseSecondPc, testMpegRefuseSecond);
+            runtime.registerFunction(kMpegRefuseDonePc, testMpegRefuseDone);
+            runtime.registerFunction(kMpegRefuseStreamPc, testMpegRefuseStreamCallback);
+            gMpegRefuseDataAddrs.clear();
+            gMpegRefuseFirstResult.store(-999, std::memory_order_release);
+            gMpegRefuseSecondResult.store(-999, std::memory_order_release);
+            const uint32_t packetSize = writeMpegManyVideoPackets(rdram);
+            gMpegManyPacketSize.store(packetSize, std::memory_order_release);
+
+            R5900Context addCtx{};
+            setRegU32(addCtx, 4, kMpegNoDataHandle);
+            setRegU32(addCtx, 5, 0u);
+            setRegU32(addCtx, 6, 0u);
+            setRegU32(addCtx, 7, kMpegRefuseStreamPc);
+            setRegU32(addCtx, 8, 0u);
+            ps2_stubs::sceMpegAddStrCallback(rdram.data(), &addCtx, &runtime);
+
+            R5900Context mainContext{};
+            mainContext.pc = kMpegRefuseMainPc;
+            runtime.eeScheduler().reset(rdram.data(), mainContext);
+            runSchedulerWithWatchdog(runtime);
+
+            t.Equals(gMpegRefuseFirstResult.load(std::memory_order_acquire), static_cast<int32_t>(2u * packetSize),
+                     "demux should report only the bytes in front of the refused packet");
+            t.Equals(gMpegRefuseSecondResult.load(std::memory_order_acquire), static_cast<int32_t>(2u * packetSize),
+                     "the next call should take the refused packet and the one after it");
+            const std::vector<uint32_t> expected = {0u, 1u, 2u, 2u, 3u};
+            t.Equals(gMpegRefuseDataAddrs.size(), expected.size(),
+                     "the refused packet should be offered again, and nothing after it before that");
+            for (size_t i = 0u; i < expected.size() && i < gMpegRefuseDataAddrs.size(); ++i)
+            {
+                t.Equals(gMpegRefuseDataAddrs[i], kMpegManyPacketBase + expected[i] * packetSize + 9u,
+                         "stream callbacks should see the packets in stream order, the refused one twice");
+            }
         });
 
         tc.Run("sceSdRemote isolates voice transfers from block streaming state", [](TestCase &t)
