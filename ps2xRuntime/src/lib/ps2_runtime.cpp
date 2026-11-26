@@ -7,6 +7,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/ps2_host_gs.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/GS.h"
@@ -445,6 +446,38 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         }
     }
     const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
+    if (const PS2HostGs &hostGs = ps2HostGs(); hostGs.copyFrame)
+    {
+        // A host GS draws the picture: show its latest frame (it is current every host frame).
+        uint32_t hostWidth = 0u;
+        uint32_t hostHeight = 0u;
+        if (hostGs.copyFrame(hostGs.user, s_scratch, hostWidth, hostHeight) && hostWidth != 0u && hostHeight != 0u &&
+            s_scratch.size() >= static_cast<size_t>(hostWidth) * hostHeight * 4u)
+        {
+            const uint32_t copyWidth = std::min<uint32_t>(hostWidth, FB_WIDTH);
+            const uint32_t copyHeight = std::min<uint32_t>(hostHeight, FB_HEIGHT);
+            std::fill(s_uploadBuffer.begin(), s_uploadBuffer.end(), 0u);
+            for (uint32_t y = 0; y < copyHeight; ++y)
+                std::memcpy(s_uploadBuffer.data() + static_cast<size_t>(y) * FB_WIDTH * 4u,
+                            s_scratch.data() + static_cast<size_t>(y) * hostWidth * 4u,
+                            static_cast<size_t>(copyWidth) * 4u);
+            UpdateTexture(tex, s_uploadBuffer.data());
+            outWidth = copyWidth;
+            outHeight = copyHeight;
+            s_lastWidth = copyWidth;
+            s_lastHeight = copyHeight;
+            s_hasUploadedFrame = true;
+            s_lastPresentationTick = currentTick;
+            s_hasLatchedInitialFrame = true;
+            return;
+        }
+        if (s_hasUploadedFrame)
+        {
+            outWidth = (s_lastWidth != 0u) ? s_lastWidth : FB_WIDTH;
+            outHeight = (s_lastHeight != 0u) ? s_lastHeight : DEFAULT_DISPLAY_HEIGHT;
+            return;
+        }
+    }
     if (needsLatch)
     {
         rt->gs().latchHostPresentationFrame();
@@ -2425,12 +2458,15 @@ void PS2Runtime::kickGifDmaChainFromMMIO(uint8_t *rdram,
     ps2TraceGuestWrite(rdram, GIF_TADR, 4u, tadr, 0u, "WRITE32", ctx);
     m_memory.writeIORegister(GIF_TADR, tadr);
     ps2TraceGuestWrite(rdram, GIF_CHCR, 4u, chcr, 0u, "WRITE32", ctx);
-    if (m_memory.tryProcessNativeGifImageUploadChain(m_gs, tadr, chcr))
+    // The native fast paths feed the built-in GS directly, past the GIF arbiter, so a host GS
+    // would miss those packets.
+    const bool hostGsAttached = ps2HostGs().gifPacket != nullptr;
+    if (!hostGsAttached && m_memory.tryProcessNativeGifImageUploadChain(m_gs, tadr, chcr))
     {
         drainCompletedDmacHandlers(rdram);
         return;
     }
-    if (m_memory.tryProcessNativeGifPackedChain(m_gs, tadr, chcr))
+    if (!hostGsAttached && m_memory.tryProcessNativeGifPackedChain(m_gs, tadr, chcr))
     {
         drainCompletedDmacHandlers(rdram);
         return;

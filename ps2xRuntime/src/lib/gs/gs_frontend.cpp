@@ -2,6 +2,7 @@
 #include "runtime/gs/gs_cpu_backend.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
+#include "runtime/ps2_host_gs.h"
 #include <atomic>
 #include <algorithm>
 #include <cmath>
@@ -1062,6 +1063,20 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
 
 void GS::writeRegister(uint8_t regAddr, uint64_t value)
 {
+    // Only the HLE GS library stubs write registers this way (GIF packets use the unlocked path).
+    // A host GS gets the same write as a one-register PACKED A+D packet on PATH3.
+    const PS2HostGs &host = ps2HostGs();
+    if (host.gifPacket)
+    {
+        alignas(16) uint64_t packet[4] = {
+            1ull | (1ull << 15) | (1ull << 60), // NLOOP=1, EOP, FLG=PACKED, NREG=1
+            0xEull,                             // REGS: A+D
+            value,
+            static_cast<uint64_t>(regAddr)};
+        host.gifPacket(host.user, 3, reinterpret_cast<const uint8_t *>(packet), sizeof(packet));
+        if (host.exclusive && (regAddr < 0x60u || regAddr > 0x62u))
+            return;
+    }
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     writeRegisterUnlocked(regAddr, value);
 }
@@ -1632,6 +1647,9 @@ void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
 
 bool GS::clearFramebufferContext(uint32_t contextIndex, uint32_t rgba)
 {
+    // A shortcut of the built-in GS; the clear sprite that follows it reaches a host GS as packets.
+    if (ps2HostGs().gifPacket && ps2HostGs().exclusive)
+        return false;
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     return m_backend && m_backend->ClearFramebuffer(m_ctx[(contextIndex != 0u) ? 1 : 0], rgba);
 }

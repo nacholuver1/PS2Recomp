@@ -1,4 +1,5 @@
 #include "runtime/ee_scheduler.h"
+#include "runtime/ps2_host_gs.h"
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
@@ -1971,6 +1972,8 @@ void EeScheduler::processEvent(const EeEvent &event)
         }
         m_vsyncFlagAddress = 0u;
         m_vsyncTickAddress = 0u;
+        if (const PS2HostGs &hostGs = ps2HostGs(); hostGs.vsync)
+            hostGs.vsync(hostGs.user, m_vsyncTick, (m_vsyncTick & 1u) != 0u ? 1 : 0);
         completeVSync(m_vsyncTick);
         if (m_gsVSyncCallback != 0u && m_runtime.hasFunction(m_gsVSyncCallback))
         {

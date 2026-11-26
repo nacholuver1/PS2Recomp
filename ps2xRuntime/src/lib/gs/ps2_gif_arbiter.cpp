@@ -1,6 +1,67 @@
 #include "runtime/gs/ps2_gif_arbiter.h"
+#include "runtime/ps2_host_gs.h"
 #include <algorithm>
 #include <cstring>
+
+namespace
+{
+    PS2HostGs g_hostGs{};
+}
+
+void ps2SetHostGs(const PS2HostGs &hooks)
+{
+    g_hostGs = hooks;
+}
+
+const PS2HostGs &ps2HostGs()
+{
+    return g_hostGs;
+}
+
+// Walks whole GIF packets; idea from KillzoneRecomp patch 0012 (drakolordx7, MIT/GPL-3.0),
+// written for this runtime.
+bool ps2GifPacketWritesGsEvent(const uint8_t *data, uint32_t sizeBytes)
+{
+    if (!data)
+        return false;
+    const uint32_t qwords = sizeBytes / 16u;
+    uint32_t q = 0u;
+    while (q < qwords)
+    {
+        uint64_t lo = 0u;
+        uint64_t hi = 0u;
+        std::memcpy(&lo, data + q * 16u, 8u);
+        std::memcpy(&hi, data + q * 16u + 8u, 8u);
+        ++q;
+        const uint32_t nloop = static_cast<uint32_t>(lo & 0x7FFFu);
+        const uint32_t flg = static_cast<uint32_t>((lo >> 58u) & 0x3u);
+        uint32_t nreg = static_cast<uint32_t>((lo >> 60u) & 0xFu);
+        if (nreg == 0u)
+            nreg = 16u;
+        if (flg == 0u) // PACKED: only A+D (descriptor 0xE) can reach SIGNAL/FINISH/LABEL
+        {
+            for (uint32_t l = 0u; l < nloop; ++l)
+            {
+                for (uint32_t r = 0u; r < nreg; ++r, ++q)
+                {
+                    if (q >= qwords)
+                        return false;
+                    if (((hi >> (4u * r)) & 0xFu) == 0xEu)
+                    {
+                        const uint8_t addr = data[q * 16u + 8u];
+                        if (addr >= 0x60u && addr <= 0x62u)
+                            return true;
+                    }
+                }
+            }
+        }
+        else if (flg == 1u) // REGLIST: two 64-bit registers per qword, addresses 0x00-0x0F only
+            q += (nloop * nreg + 1u) / 2u;
+        else // IMAGE (and FLG=3)
+            q += nloop;
+    }
+    return false;
+}
 
 GifArbiter::GifArbiter(ProcessPacketFn processFn)
     : m_processFn(std::move(processFn))
@@ -57,7 +118,11 @@ void GifArbiter::drain()
         auto &pkt = m_queue[i];
         if (!pkt.data.empty())
         {
-            m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));
+            const uint32_t size = static_cast<uint32_t>(pkt.data.size());
+            if (g_hostGs.gifPacket)
+                g_hostGs.gifPacket(g_hostGs.user, static_cast<int>(pkt.pathId), pkt.data.data(), size);
+            if (!(g_hostGs.gifPacket && g_hostGs.exclusive) || ps2GifPacketWritesGsEvent(pkt.data.data(), size))
+                m_processFn(pkt.data.data(), size);
         }
     }
     m_queue.clear();

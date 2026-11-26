@@ -1,3 +1,5 @@
+#include "runtime/gs/ps2_gif_arbiter.h"
+#include "runtime/ps2_host_gs.h"
 #include "MiniTest.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/gs/gs_frontend.h"
@@ -1106,6 +1108,65 @@ void register_ps2_memory_tests()
             t.Equals(order[0], static_cast<uint8_t>(0x11u), "PATH1 should be drained first");
             t.Equals(order[1], static_cast<uint8_t>(0x22u), "PATH2 should be drained second");
             t.Equals(order[2], static_cast<uint8_t>(0x33u), "PATH3 should be drained third");
+        });
+
+        tc.Run("GIF arbiter forwards packets to a host GS; exclusive keeps only GS event writes", [](TestCase &t)
+        {
+            auto adPacket = [](uint8_t reg)
+            {
+                std::vector<uint8_t> p;
+                appendU64(p, 1ull | (1ull << 15) | (1ull << 60)); // NLOOP=1 EOP PACKED NREG=1
+                appendU64(p, 0xEull);                             // A+D
+                appendU64(p, 0x1234ull);
+                appendU64(p, static_cast<uint64_t>(reg));
+                return p;
+            };
+            const std::vector<uint8_t> prim = adPacket(0x00u);
+            const std::vector<uint8_t> finish = adPacket(0x61u);
+            std::vector<uint8_t> image;
+            appendU64(image, 1ull | (1ull << 15) | (2ull << 58)); // IMAGE, 1 qword of data
+            appendU64(image, 0ull);
+            appendU64(image, 0x61ull << 56); // data that looks like an A+D address must not count
+            appendU64(image, 0x61ull);
+
+            t.IsFalse(ps2GifPacketWritesGsEvent(prim.data(), static_cast<uint32_t>(prim.size())), "PRIM is no GS event");
+            t.IsTrue(ps2GifPacketWritesGsEvent(finish.data(), static_cast<uint32_t>(finish.size())), "FINISH is a GS event");
+            t.IsFalse(ps2GifPacketWritesGsEvent(image.data(), static_cast<uint32_t>(image.size())), "IMAGE data is skipped");
+
+            struct Seen
+            {
+                std::vector<int> paths;
+            } seen;
+            uint32_t processed = 0u;
+            GifArbiter arbiter([&](const uint8_t *, uint32_t) { ++processed; });
+
+            PS2HostGs host{};
+            host.user = &seen;
+            host.gifPacket = [](void *user, int path, const uint8_t *, uint32_t) { static_cast<Seen *>(user)->paths.push_back(path); };
+            host.exclusive = false;
+            ps2SetHostGs(host);
+            arbiter.submit(GifPathId::Path3, prim.data(), static_cast<uint32_t>(prim.size()));
+            arbiter.submit(GifPathId::Path1, finish.data(), static_cast<uint32_t>(finish.size()));
+            arbiter.drain();
+            t.Equals(seen.paths.size(), static_cast<size_t>(2u), "host GS sees both packets");
+            t.Equals(seen.paths[0], 1, "host GS sees arbiter order (PATH1 first)");
+            t.Equals(processed, 2u, "built-in GS still processes both when not exclusive");
+
+            host.exclusive = true;
+            ps2SetHostGs(host);
+            seen.paths.clear();
+            processed = 0u;
+            arbiter.submit(GifPathId::Path3, prim.data(), static_cast<uint32_t>(prim.size()));
+            arbiter.submit(GifPathId::Path3, finish.data(), static_cast<uint32_t>(finish.size()));
+            arbiter.drain();
+            t.Equals(seen.paths.size(), static_cast<size_t>(2u), "exclusive host GS sees both packets");
+            t.Equals(processed, 1u, "exclusive: built-in GS only gets the FINISH packet");
+
+            ps2SetHostGs(PS2HostGs{});
+            processed = 0u;
+            arbiter.submit(GifPathId::Path3, prim.data(), static_cast<uint32_t>(prim.size()));
+            arbiter.drain();
+            t.Equals(processed, 1u, "without a host GS nothing changes");
         });
 
         tc.Run("VIF DIRECTHL stalls behind queued PATH3 IMAGE packets", [](TestCase &t)
