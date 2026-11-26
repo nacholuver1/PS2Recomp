@@ -120,6 +120,14 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     }
 
     btns &= static_cast<uint16_t>(~m_scriptedButtons.load(std::memory_order_relaxed)); // active-low
+    const uint32_t sticks = m_scriptedSticks.load(std::memory_order_relaxed);
+    static constexpr int kStickByte[4] = {6, 7, 4, 5}; // lx, ly, rx, ry
+    for (int i = 0; i < 4; ++i)
+    {
+        const uint8_t v = static_cast<uint8_t>(sticks >> (8 * i));
+        if (v != kPadStickCenter)
+            data[kStickByte[i]] = v;
+    }
 
     data[2] = static_cast<uint8_t>(btns & 0xFF);
     data[3] = static_cast<uint8_t>(btns >> 8);

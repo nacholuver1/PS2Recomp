@@ -19,8 +19,14 @@ public:
     // SQUARE 0x8000) read as pressed in addition to the real controller or keyboard.
     void setScriptedButtons(uint16_t pressedMask) noexcept { m_scriptedButtons.store(pressedMask, std::memory_order_relaxed); }
 
+    // Scripted sticks, packed as lx | ly << 8 | rx << 16 | ry << 24 (0x00 = left/up, 0xFF =
+    // right/down). An axis byte of 0x80 (centre) leaves that axis to the real controller.
+    static constexpr uint32_t kSticksCentred = 0x80808080u;
+    void setScriptedSticks(uint32_t packed) noexcept { m_scriptedSticks.store(packed, std::memory_order_relaxed); }
+
 private:
     std::atomic<uint16_t> m_scriptedButtons{0};
+    std::atomic<uint32_t> m_scriptedSticks{kSticksCentred};
 };
 
 #endif
