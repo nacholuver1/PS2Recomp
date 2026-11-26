@@ -2,6 +2,10 @@
 #include "LibC.h"
 #include "ps2_log.h"
 
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+
 namespace ps2_stubs
 {
     namespace
@@ -625,9 +629,44 @@ namespace ps2_stubs
             }
 
             std::string rendered = formatPs2StringWithArgs(rdram, ctx, runtime, formatOwned.c_str(), 2);
+            const size_t fullLen = rendered.size();
             if (rendered.size() >= kSafeSprintfBytes)
             {
                 rendered.resize(kSafeSprintfBytes - 1);
+            }
+            static const bool sprintfLog = []
+            {
+                const char *v = std::getenv("PS2X_SPRINTF_LOG");
+                return v && *v && *v != '0';
+            }();
+            static std::atomic<uint32_t> sprintfLogLines{0u};
+            if (sprintfLog && sprintfLogLines.fetch_add(1u, std::memory_order_relaxed) < 20000u)
+            {
+                // Non-ASCII bytes (Shift-JIS) as \xNN so the format's exact bytes are visible.
+                auto escaped = [](const std::string &s)
+                {
+                    std::string out;
+                    char hex[8];
+                    for (unsigned char c : s)
+                    {
+                        if (c >= 0x20 && c < 0x7F && c != '\\')
+                        {
+                            out.push_back(static_cast<char>(c));
+                        }
+                        else
+                        {
+                            std::snprintf(hex, sizeof(hex), "\\x%02X", c);
+                            out.append(hex);
+                        }
+                    }
+                    return out;
+                };
+                std::cerr << "[sprintf] ra=0x" << std::hex << getRegU32(ctx, 31) << " dest=0x" << str_addr
+                          << " a2=0x" << getRegU32(ctx, 6) << " a3=0x" << getRegU32(ctx, 7)
+                          << " t0=0x" << getRegU32(ctx, 8) << std::dec << " len=" << fullLen
+                          << (fullLen >= kSafeSprintfBytes ? " TRUNCATED" : "")
+                          << " fmt=\"" << escaped(formatOwned) << "\" out=\"" << escaped(rendered) << "\""
+                          << std::endl;
             }
             const size_t writeLen = rendered.size() + 1u;
             if (writeGuestBytes(rdram, runtime, str_addr, reinterpret_cast<const uint8_t *>(rendered.c_str()), writeLen))

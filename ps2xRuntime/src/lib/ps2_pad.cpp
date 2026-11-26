@@ -25,7 +25,7 @@ namespace
     constexpr uint16_t PAD_L2 = 0x0100u;
 }
 
-bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
+bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
 {
     if (!data || size < 32)
         return false;
@@ -119,9 +119,21 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             clearBit(PAD_SELECT);
     }
 
+    static constexpr int kStickByte[4] = {6, 7, 4, 5}; // lx, ly, rx, ry
+    if (const InputHook hook = m_hook.load(std::memory_order_acquire))
+    {
+        uint16_t pressed = static_cast<uint16_t>(~btns);
+        uint32_t real = 0;
+        for (int i = 0; i < 4; ++i)
+            real |= uint32_t(data[kStickByte[i]]) << (8 * i);
+        hook(m_hookUser.load(std::memory_order_relaxed), port, pressed, real);
+        btns = static_cast<uint16_t>(~pressed);
+        for (int i = 0; i < 4; ++i)
+            data[kStickByte[i]] = static_cast<uint8_t>(real >> (8 * i));
+    }
+
     btns &= static_cast<uint16_t>(~m_scriptedButtons.load(std::memory_order_relaxed)); // active-low
     const uint32_t sticks = m_scriptedSticks.load(std::memory_order_relaxed);
-    static constexpr int kStickByte[4] = {6, 7, 4, 5}; // lx, ly, rx, ry
     for (int i = 0; i < 4; ++i)
     {
         const uint8_t v = static_cast<uint8_t>(sticks >> (8 * i));
