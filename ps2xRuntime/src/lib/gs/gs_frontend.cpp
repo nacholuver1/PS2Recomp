@@ -1385,6 +1385,21 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     {
         m_trxdir = static_cast<uint32_t>(value & 0x3);
 
+        if (m_trxdir == 1u)
+        {
+            // Local-to-host (VRAM read back by the game). Renderers that cannot return VRAM need to
+            // know whether a game does this, so it is reported (first 8, then every 1024th).
+            static std::atomic<uint32_t> s_localToHost{0u};
+            const uint32_t n = s_localToHost.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            if (n <= 8u || (n % 1024u) == 0u)
+            {
+                std::cerr << "[gs] local-to-host transfer #" << n << ": sbp=0x" << std::hex << m_bitbltbuf.sbp
+                          << " sbw=" << std::dec << static_cast<uint32_t>(m_bitbltbuf.sbw) << " spsm=0x" << std::hex
+                          << static_cast<uint32_t>(m_bitbltbuf.spsm) << std::dec << " " << m_trxreg.rrw << "x"
+                          << m_trxreg.rrh << " at (" << m_trxpos.ssax << "," << m_trxpos.ssay << ")" << std::endl;
+            }
+        }
+
         if (m_backend)
         {
             GSTransferCommand command{};
@@ -1630,7 +1645,15 @@ bool GS::clearActiveFramebuffer(uint32_t rgba)
 uint32_t GS::consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
-    return m_backend ? m_backend->ConsumeLocalToHostBytes(dst, maxBytes) : 0u;
+    const uint32_t got = m_backend ? m_backend->ConsumeLocalToHostBytes(dst, maxBytes) : 0u;
+    if (got != 0u)
+    {
+        static std::atomic<uint32_t> s_reads{0u};
+        const uint32_t n = s_reads.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (n <= 8u || (n % 1024u) == 0u)
+            std::cerr << "[gs] local-to-host read #" << n << ": " << got << " bytes handed to the guest" << std::endl;
+    }
+    return got;
 }
 
 void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)

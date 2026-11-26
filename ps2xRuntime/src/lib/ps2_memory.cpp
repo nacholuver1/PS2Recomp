@@ -1448,6 +1448,17 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                 uint32_t chcr = value;
                 uint32_t mode = (chcr >> 2) & 0x3;
 
+                if (channelBase == 0x10009000u && (chcr & 1u) == 0u)
+                {
+                    // VIF1 DMA with DIR=0 (FIFO to memory) is how a game reads GS VRAM back. This
+                    // runtime sends it the other way; report it (first 8, then every 1024th).
+                    static std::atomic<uint32_t> s_vif1ToMemory{0u};
+                    const uint32_t n = s_vif1ToMemory.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                    if (n <= 8u || (n % 1024u) == 0u)
+                        std::cerr << "[gs] VIF1 DMA to memory (GS readback) #" << n << ": madr=0x" << std::hex << madr
+                                  << " qwc=" << std::dec << qwc << std::endl;
+                }
+
                 if (mode == 0 && qwc > 0)
                 {
                     enqueueTransfer(madr, qwc);
