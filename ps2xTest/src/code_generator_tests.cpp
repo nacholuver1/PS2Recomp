@@ -1552,6 +1552,49 @@ void register_code_generator_tests()
                      "MADDA must continue writing ACC");
         });
 
+        tc.Run("VU0 macro FMAC ops set MAC flags; MAX, MOVE and CLIP do not", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+            auto macro = [](uint32_t raw) {
+                Instruction inst{};
+                inst.raw = raw;
+                inst.opcode = OPCODE_COP2;
+                inst.rs = (raw >> 21) & 0x1F;
+                inst.rt = (raw >> 16) & 0x1F;
+                inst.rd = (raw >> 11) & 0x1F;
+                inst.sa = (raw >> 6) & 0x1F;
+                inst.function = raw & 0x3F;
+                inst.vectorInfo.vectorField = static_cast<uint8_t>((raw >> 21) & 0xF);
+                return inst;
+            };
+            // COP2 macro encodings from their fields: dest = x,y,z,w bits (x = 8), ft, fs, fd.
+            auto special1 = [](uint32_t dest, uint32_t ft, uint32_t fs, uint32_t fd, uint32_t func) {
+                return 0x4A000000u | (dest << 21) | (ft << 16) | (fs << 11) | (fd << 6) | func;
+            };
+            auto special2 = [](uint32_t dest, uint32_t ft, uint32_t fs, uint32_t op) {
+                return 0x4A000000u | (dest << 21) | (ft << 16) | (fs << 11) | ((op >> 2) << 6) | 0x3Cu | (op & 3u);
+            };
+            // vsub.xyzw vf1, vf2, vf3: flags from vf1, all four fields.
+            const std::string vsub = gen.translateInstruction(macro(special1(0xF, 3, 2, 1, 0x2C)));
+            t.IsTrue(vsub.find("ctx->vu0_mac_flags =") != std::string::npos, "VSUB must set MAC flags");
+            t.IsTrue(vsub.find("macRes = ctx->vu0_vf[1]") != std::string::npos, "VSUB flags come from fd");
+            t.IsTrue(vsub.find("& 0xFFu") != std::string::npos, "xyzw keeps all Z and S bits");
+            // vsub.z vf9, vf9, vf9: only the z bits (Zz 0x2, Sz 0x20).
+            const std::string vsubz = gen.translateInstruction(macro(special1(0x2, 9, 9, 9, 0x2C)));
+            t.IsTrue(vsubz.find("& 0x22u") != std::string::npos, "a z-only op keeps only Zz and Sz");
+            // vmulax.xyzw ACC, vf10, vf11x (Special2 0x18): flags from ACC.
+            const std::string mula = gen.translateInstruction(macro(special2(0xF, 11, 10, 0x18)));
+            t.IsTrue(mula.find("macRes = ctx->vu0_acc") != std::string::npos, "MULA flags come from ACC");
+            // vmaddw.xy vf12, vf13, vf0w (Special1 bc 0x0B).
+            const std::string maddw = gen.translateInstruction(macro(special1(0xC, 0, 13, 12, 0x0B)));
+            t.IsTrue(maddw.find("macRes = ctx->vu0_vf[12]") != std::string::npos, "MADDw sets flags from fd");
+            t.IsTrue(maddw.find("& 0xCCu") != std::string::npos, "an xy op keeps only the x and y bits");
+            // No flags: vmove (Special2 0x30), vmax (Special1 0x2B), vnop (Special2 0x2F), vclip (0x1F).
+            t.IsTrue(gen.translateInstruction(macro(special2(0xF, 4, 5, 0x30))).find("vu0_mac_flags") == std::string::npos, "VMOVE sets no MAC flags");
+            t.IsTrue(gen.translateInstruction(macro(special1(0xF, 3, 2, 1, 0x2B))).find("vu0_mac_flags") == std::string::npos, "VMAX sets no MAC flags");
+            t.IsTrue(gen.translateInstruction(macro(special2(0x0, 0, 0, 0x2F))).find("vu0_mac_flags") == std::string::npos, "VNOP sets no MAC flags");
+            t.IsTrue(gen.translateInstruction(macro(special2(0xE, 3, 2, 0x1F))).find("vu0_mac_flags") == std::string::npos, "VCLIP sets no MAC flags");
+        });
+
         tc.Run("VU0 OPMULA and OPMSUB use cross-product lane permutations", [](TestCase &t) {
             Instruction inst{};
             inst.rt = 7;

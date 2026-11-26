@@ -376,6 +376,8 @@ inline __m128 ps2_vmul(__m128 a, __m128 b)
 #define PS2_VDIV(a, b) _mm_div_ps((__m128)(a), (__m128)(b))
 #define PS2_VMULQ(a, q) _mm_mul_ps((__m128)(a), _mm_set1_ps(q))
 #define PS2_VBLEND(a, b, mask) PS2_BLENDV_PS((__m128)(a), (__m128)(b), (__m128)(mask))
+// _mm_movemask_ps lane order (bit 0 = x) to VU flag field order (bit 3 = x ... bit 0 = w).
+#define PS2_VU_REV4(m) static_cast<uint32_t>(0xF7B3D591E6A2C480ull >> (((m) & 0xF) * 4) & 0xF)
 
 // Memory access helpers - Hybrid Fast/Slow Path
 // Fast path: Direct RDRAM access (masked).

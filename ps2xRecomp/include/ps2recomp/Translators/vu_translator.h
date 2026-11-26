@@ -15,6 +15,10 @@ namespace ps2recomp
         std::string translate(const Instruction &inst);
 
     private:
+        std::string translateOp(const Instruction &inst);
+        // VU0 macro-mode FMAC ops update the MAC flags (CFC2 vi17): code for that, or "".
+        static std::string macFlagUpdate(const Instruction &inst);
+
         CodeGenerator &m_codeGenerator;
     };
 }

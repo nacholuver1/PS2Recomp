@@ -18,6 +18,57 @@ namespace ps2recomp
 
     std::string VuTranslator::translate(const Instruction &inst)
     {
+        std::string code = translateOp(inst);
+        const std::string flags = macFlagUpdate(inst);
+        if (!flags.empty())
+            code += " " + flags;
+        return code;
+    }
+
+    // The MAC flags of a macro-mode FMAC op: for each field it writes, Z (bits 3..0 = x,y,z,w) when
+    // the result is zero and S (bits 7..4) when its sign bit is set; fields it does not write read
+    // 0. Overflow and underflow (bits 15..8) are not modelled. Without this, CFC2 vi17 read 0 for
+    // ever: Kessen II tests the Z sign of a transformed point this way (0x16EFBC, 0x199CCC).
+    // Flags are visible at once, like PCSX2's macro-mode COP2; on hardware they lag a few cycles,
+    // which is what PCSX2's per-game COP2 patches reorder around.
+    std::string VuTranslator::macFlagUpdate(const Instruction &inst)
+    {
+        if (inst.opcode != OPCODE_COP2 || inst.rs < COP2_CO)
+            return {};
+        const uint8_t special1 = static_cast<uint8_t>(inst.function & 0x3F);
+        const char *dest = nullptr;
+        if (special1 >= 0x3C)
+        {
+            const uint8_t f = static_cast<uint8_t>((((inst.raw >> 6) & 0x1F) << 2) | (inst.raw & 0x3));
+            // ADDA/SUBA/MADDA/MSUBA bc (0x00-0x0F), MULA bc/q/i (0x18-0x1C, 0x1E), the q/i and
+            // full forms 0x20-0x2A and 0x2C-0x2D, OPMULA 0x2E. Not ITOF/FTOI, ABS, CLIP, NOP, MOVE...
+            const bool fmac = f <= 0x0F || (f >= 0x18 && f <= 0x1C) || f == 0x1E ||
+                              (f >= 0x20 && f <= 0x2A) || f == 0x2C || f == 0x2D || f == 0x2E;
+            if (!fmac)
+                return {};
+            dest = "ctx->vu0_acc";
+        }
+        else
+        {
+            const uint8_t f = special1;
+            // ADD/SUB/MADD/MSUB bc (0x00-0x0F), MUL bc/q/i (0x18-0x1C, 0x1E), 0x20-0x2A, SUB,
+            // MSUB, OPMSUB (0x2C-0x2E). Not MAX/MINI (0x10-0x17, 0x1D, 0x1F, 0x2B, 0x2F) or the
+            // integer ops above 0x2F.
+            const bool fmac = f <= 0x0F || (f >= 0x18 && f <= 0x1C) || f == 0x1E ||
+                              (f >= 0x20 && f <= 0x2A) || (f >= 0x2C && f <= 0x2E);
+            if (!fmac)
+                return {};
+        }
+        const unsigned field = inst.vectorInfo.vectorField & 0xFu;   // bit 3 = x ... bit 0 = w
+        const std::string reg = dest ? std::string(dest) : fmt::format("ctx->vu0_vf[{}]", inst.sa);
+        return fmt::format("{{ const __m128 macRes = {}; ctx->vu0_mac_flags = "
+                           "((PS2_VU_REV4(_mm_movemask_ps(_mm_cmpeq_ps(macRes, _mm_setzero_ps()))) | "
+                           "(PS2_VU_REV4(_mm_movemask_ps(macRes)) << 4)) & 0x{:X}u); }}",
+                           reg, field | (field << 4));
+    }
+
+    std::string VuTranslator::translateOp(const Instruction &inst)
+    {
         uint8_t format = inst.rs; // Use parsed rs field for COP2 format
         uint8_t rt = inst.rt;
         uint8_t rd = inst.rd;
