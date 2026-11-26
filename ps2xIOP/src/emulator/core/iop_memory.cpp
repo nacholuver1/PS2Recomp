@@ -1,5 +1,7 @@
 #include "iop_memory.h"
 
+#include "ps2x/iop/iop_host_spu2.h"
+
 #include <algorithm>
 #include <cstring>
 
@@ -21,6 +23,111 @@ namespace ps2x::iop::detail
         uint32_t alignUp(uint32_t value, uint32_t alignment)
         {
             return (value + alignment - 1u) & ~(alignment - 1u);
+        }
+    }
+
+    namespace
+    {
+        IopHostSpu2 g_hostSpu2{};
+        bool g_hostSpu2Installed = false;
+        // Raised by the host inside a hook, delivered by IopMemory::serviceHostSpu2.
+        uint32_t g_hostSpu2Pending = 0u; // bit 0 IRQ, bit 1 DMA core 0 done, bit 2 DMA core 1 done
+        std::vector<int16_t> g_hostSpu2Samples;
+    }
+}
+
+namespace ps2x::iop
+{
+    void iopSetHostSpu2(const IopHostSpu2 &hooks)
+    {
+        detail::g_hostSpu2 = hooks;
+        detail::g_hostSpu2Installed = hooks.read16 && hooks.write16 && hooks.dmaStart && hooks.advance;
+    }
+
+    const IopHostSpu2 &iopHostSpu2()
+    {
+        return detail::g_hostSpu2;
+    }
+
+    bool iopHasHostSpu2()
+    {
+        return detail::g_hostSpu2Installed;
+    }
+
+    void iopSpu2RaiseIrq()
+    {
+        detail::g_hostSpu2Pending |= 1u;
+    }
+
+    void iopSpu2DmaComplete(int core)
+    {
+        detail::g_hostSpu2Pending |= (core == 0) ? 2u : 4u;
+    }
+
+    void iopSpu2PushSamples(const int16_t *stereo, uint32_t frames)
+    {
+        if (stereo && frames)
+            detail::g_hostSpu2Samples.insert(detail::g_hostSpu2Samples.end(), stereo, stereo + frames * 2u);
+    }
+}
+
+namespace ps2x::iop::detail
+{
+    uint16_t IopMemory::spu2Read16(uint32_t phys) const
+    {
+        if (!g_hostSpu2Installed)
+            return m_spu2.read16(phys);
+        const uint16_t value = g_hostSpu2.read16(g_hostSpu2.user, phys, hostSpu2Cycle());
+        serviceHostSpu2();
+        return value;
+    }
+
+    void IopMemory::spu2Write16(uint32_t phys, uint16_t value)
+    {
+        if (!g_hostSpu2Installed)
+        {
+            m_spu2.write16(phys, value);
+            return;
+        }
+        g_hostSpu2.write16(g_hostSpu2.user, phys, value, hostSpu2Cycle());
+        serviceHostSpu2();
+    }
+
+    // Turns what the host raised into IOP interrupts (const: register reads can raise them too).
+    void IopMemory::serviceHostSpu2() const
+    {
+        const uint32_t pending = g_hostSpu2Pending;
+        if (pending == 0u)
+            return;
+        g_hostSpu2Pending = 0u;
+        auto &self = const_cast<IopMemory &>(*this);
+        if ((pending & 1u) != 0u)
+            self.queueInterrupt(IopSpu2::kIrq, 0u);
+        for (uint32_t core = 0; core < 2u; ++core)
+        {
+            if ((pending & (2u << core)) == 0u)
+                continue;
+            const uint32_t chcr = core == 0u ? kDmaSpu0Chcr : kDmaSpu1Chcr;
+            const uint32_t madrAddress = chcr - 2u * sizeof(uint32_t);
+            const uint32_t bcrAddress = chcr - sizeof(uint32_t);
+            const uint32_t bcr = self.m_hardware[bcrAddress];
+            const uint32_t words = std::max<uint32_t>(bcr & 0xFFFFu, 1u) * std::max<uint32_t>(bcr >> 16u, 1u);
+            self.m_hardware[madrAddress] = self.m_hardware[madrAddress] + words * 4u;
+            self.m_hardware[chcr] &= ~kDmaStart;
+            self.queueInterrupt(core == 0u ? kDmaSpu0Irq : kDmaSpu1Irq, 0u);
+        }
+    }
+
+    void IopMemory::advanceHostSpu2(std::vector<int16_t> &out)
+    {
+        if (!g_hostSpu2Installed)
+            return;
+        g_hostSpu2.advance(g_hostSpu2.user, hostSpu2Cycle());
+        serviceHostSpu2();
+        if (!g_hostSpu2Samples.empty())
+        {
+            out.insert(out.end(), g_hostSpu2Samples.begin(), g_hostSpu2Samples.end());
+            g_hostSpu2Samples.clear();
         }
     }
 
@@ -60,7 +167,7 @@ namespace ps2x::iop::detail
         if (phys == IopSio2::kDataOut)
             return m_sio2.readData();
         if (IopSpu2::contains(phys))
-            return static_cast<uint8_t>(m_spu2.read16(phys & ~1u) >> ((phys & 1u) * 8u));
+            return static_cast<uint8_t>(spu2Read16(phys & ~1u) >> ((phys & 1u) * 8u));
         const uint32_t value = readHardware32(phys & ~3u);
         return static_cast<uint8_t>(value >> ((phys & 3u) * 8u));
     }
@@ -75,7 +182,7 @@ namespace ps2x::iop::detail
             return value;
         }
         if ((phys & 1u) == 0u && IopSpu2::contains(phys))
-            return m_spu2.read16(phys);
+            return spu2Read16(phys);
         return static_cast<uint16_t>(read8(address) | (static_cast<uint16_t>(read8(address + 1u)) << 8u));
     }
 
@@ -95,7 +202,14 @@ namespace ps2x::iop::detail
             return value;
         }
         if ((phys & 3u) == 0u && IopSpu2::contains(phys))
-            return m_spu2.read16(phys) | (static_cast<uint32_t>(m_spu2.read16(phys + 2u)) << 16u);
+            return spu2Read16(phys) | (static_cast<uint32_t>(spu2Read16(phys + 2u)) << 16u);
+        if (g_hostSpu2Installed && g_hostSpu2.dmaMadr && (phys == kDmaSpu0Chcr - 8u || phys == kDmaSpu1Chcr - 8u))
+        {
+            const uint32_t chcr = phys + 8u;
+            const auto control = m_hardware.find(chcr);
+            if (control != m_hardware.end() && (control->second & kDmaStart) != 0u)
+                return g_hostSpu2.dmaMadr(g_hostSpu2.user, phys == kDmaSpu1Chcr - 8u ? 1 : 0);
+        }
         if ((phys & 3u) == 0u && isHardwareAddress(phys))
             return readHardware32(phys);
 
@@ -127,8 +241,8 @@ namespace ps2x::iop::detail
         if (IopSpu2::contains(phys))
         {
             const uint32_t shift = (phys & 1u) * 8u;
-            const uint16_t current = m_spu2.read16(phys & ~1u);
-            m_spu2.write16(phys & ~1u, static_cast<uint16_t>((current & ~(0xFFu << shift)) | (static_cast<uint32_t>(value) << shift)));
+            const uint16_t current = spu2Read16(phys & ~1u);
+            spu2Write16(phys & ~1u, static_cast<uint16_t>((current & ~(0xFFu << shift)) | (static_cast<uint32_t>(value) << shift)));
             return;
         }
         const uint32_t aligned = phys & ~3u;
@@ -149,7 +263,7 @@ namespace ps2x::iop::detail
         }
         if ((phys & 1u) == 0u && IopSpu2::contains(phys))
         {
-            m_spu2.write16(phys, value);
+            spu2Write16(phys, value);
             return;
         }
         write8(address, static_cast<uint8_t>(value));
@@ -172,8 +286,8 @@ namespace ps2x::iop::detail
         }
         if ((phys & 3u) == 0u && IopSpu2::contains(phys))
         {
-            m_spu2.write16(phys, static_cast<uint16_t>(value));
-            m_spu2.write16(phys + 2u, static_cast<uint16_t>(value >> 16u));
+            spu2Write16(phys, static_cast<uint16_t>(value));
+            spu2Write16(phys + 2u, static_cast<uint16_t>(value >> 16u));
             return;
         }
         if ((phys & 3u) == 0u)
@@ -299,6 +413,22 @@ namespace ps2x::iop::detail
         }
         if (address != kDmaSpu0Chcr && address != kDmaSpu1Chcr)
             return;
+        if (g_hostSpu2Installed)
+        {
+            // The host owns the transfer: CHCR.TR stays set until it reports the end.
+            if ((value & kDmaStart) == 0u)
+                return;
+            const uint32_t chcrCore = address == kDmaSpu1Chcr ? 1u : 0u;
+            const uint32_t bcr = m_hardware[address - sizeof(uint32_t)];
+            const uint32_t madr = m_hardware[address - 2u * sizeof(uint32_t)] & 0x1FFFFFu;
+            const uint64_t words = static_cast<uint64_t>(std::max<uint32_t>(bcr & 0xFFFFu, 1u)) * std::max<uint32_t>(bcr >> 16u, 1u);
+            const uint64_t available = madr < RamSize ? (RamSize - madr) / 2u : 0u;
+            const uint32_t halfwords = static_cast<uint32_t>(std::min<uint64_t>(words * 2u, available));
+            g_hostSpu2.dmaStart(g_hostSpu2.user, static_cast<int>(chcrCore), reinterpret_cast<uint16_t *>(m_ram.data() + madr),
+                                madr, halfwords, (value & 1u) != 0u, hostSpu2Cycle());
+            serviceHostSpu2();
+            return;
+        }
         if ((value & kDmaStart) == 0u)
         {
             // Clearing STR aborts the channel, which is how a driver stops a looping block transfer.

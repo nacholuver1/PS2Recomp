@@ -1,4 +1,5 @@
 #include "iop_emulator.h"
+#include "ps2x/iop/iop_host_spu2.h"
 #include "imports/iop_cdvd.h"
 #include "imports/iop_dmacman.h"
 #include "core/iop_cpu.h"
@@ -118,6 +119,7 @@ namespace ps2x::iop::detail
               imports(memory),
               loadcore(memory, imports)
         {
+            memory.setHostSpu2Clock(&hostSpu2Epoch, &totalCycles);
             reset();
         }
 
@@ -137,9 +139,12 @@ namespace ps2x::iop::detail
             earliestDmaInterrupt = UINT64_MAX;
             pendingGuestCallbacks.clear();
             nextModuleId = 1;
+            hostSpu2Epoch += totalCycles; // the host SPU2's clock keeps counting across IOP resets
             totalCycles = 0;
             spu2Cycle = 0;
             spu2Output.clear();
+            if (iopHasHostSpu2() && iopHostSpu2().reset)
+                iopHostSpu2().reset(iopHostSpu2().user, hostSpu2Epoch);
             totalInstructions = 0;
             eeCycleCarry = 0;
             activeCpu = nullptr;
@@ -674,7 +679,21 @@ namespace ps2x::iop::detail
                             nextWake = std::min(nextWake, pendingGuestCallbacks.begin()->first);
                         nextWake = timrman.nextEventCycle(nextWake);
                         // AutoDMA completions fall on SPU2 block boundaries; sleeping past them starves streams.
-                        nextWake = std::min(nextWake, spu2Cycle + static_cast<uint64_t>(memory.spu2FramesUntilBlock()) * IopSpu2::kCyclesPerSample);
+                        if (iopHasHostSpu2())
+                        {
+                            // The host SPU2 mixes in IOP time and raises IRQs as voices play: do not
+                            // skip far past it.
+                            const IopHostSpu2 &hostSpu2 = iopHostSpu2();
+                            nextWake = std::min(nextWake, totalCycles + std::max<uint64_t>(hostSpu2.maxIdleStep, 1u));
+                            if (hostSpu2.nextEvent)
+                            {
+                                const uint64_t event = hostSpu2.nextEvent(hostSpu2.user);
+                                if (event != UINT64_MAX)
+                                    nextWake = std::min(nextWake, event > hostSpu2Epoch ? event - hostSpu2Epoch : totalCycles + 1u);
+                            }
+                        }
+                        else
+                            nextWake = std::min(nextWake, spu2Cycle + static_cast<uint64_t>(memory.spu2FramesUntilBlock()) * IopSpu2::kCyclesPerSample);
                         totalCycles = std::max(totalCycles + 1u, std::min(target, nextWake));
                         continue;
                     }
@@ -783,6 +802,17 @@ namespace ps2x::iop::detail
 
         void advanceSpu2()
         {
+            if (iopHasHostSpu2())
+            {
+                constexpr size_t kHostFlushFrames = 512u;
+                memory.advanceHostSpu2(spu2Output);
+                if (spu2Output.size() >= kHostFlushFrames * 2u)
+                {
+                    host.audioOutput(spu2Output.data(), spu2Output.size() / 2u);
+                    spu2Output.clear();
+                }
+                return;
+            }
             constexpr size_t kFlushFrames = 512u;
             while (totalCycles - spu2Cycle >= IopSpu2::kCyclesPerSample)
             {
@@ -963,6 +993,7 @@ namespace ps2x::iop::detail
         uint32_t nextModuleId = 1;
         uint64_t totalCycles = 0;
         uint64_t spu2Cycle = 0;
+        uint64_t hostSpu2Epoch = 0; // cycles of the runs before the last IOP reset (host SPU2 clock)
         std::vector<int16_t> spu2Output;
         uint64_t totalInstructions = 0;
         uint64_t eeCycleCarry = 0;

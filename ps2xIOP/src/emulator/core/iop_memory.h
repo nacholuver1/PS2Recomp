@@ -139,6 +139,15 @@ namespace ps2x::iop::detail
         void mixSpu2(uint32_t frames, std::vector<int16_t> &out);
         [[nodiscard]] uint32_t spu2FramesUntilBlock() const noexcept { return m_spu2.framesUntilBlock(); }
         [[nodiscard]] IopSpu2 &spu2() noexcept { return m_spu2; }
+        // Host SPU2 (ps2x/iop/iop_host_spu2.h): the emulator's cycle count since the last IOP reset plus
+        // the cycles of the runs before it, so the host sees one monotonic clock.
+        void setHostSpu2Clock(const uint64_t *epoch, const uint64_t *cycles) noexcept
+        {
+            m_hostSpu2Epoch = epoch;
+            m_hostSpu2Clock = cycles;
+        }
+        // Advances the host SPU2, moves its samples to `out` and queues the interrupts it raised.
+        void advanceHostSpu2(std::vector<int16_t> &out);
         // Attaches a raw memory card image to a SIO2 port; a missing file is created blank on first access.
         bool attachMemoryCard(size_t port, const std::string &path);
         [[nodiscard]] std::span<const uint8_t> ram() const noexcept { return m_ram; }
@@ -158,6 +167,13 @@ namespace ps2x::iop::detail
         void writeSio2(uint32_t address, uint32_t value);
         void runSio2Dma(uint32_t chcrAddress, uint32_t chcr);
         void queueInterrupt(int irq, uint64_t delayCycles);
+        [[nodiscard]] uint16_t spu2Read16(uint32_t phys) const;
+        void spu2Write16(uint32_t phys, uint16_t value);
+        [[nodiscard]] uint64_t hostSpu2Cycle() const noexcept
+        {
+            return (m_hostSpu2Epoch ? *m_hostSpu2Epoch : 0u) + (m_hostSpu2Clock ? *m_hostSpu2Clock : 0u);
+        }
+        void serviceHostSpu2() const;
 
         std::vector<uint8_t> m_ram;
         std::vector<uint8_t> m_owned;
@@ -172,5 +188,7 @@ namespace ps2x::iop::detail
         mutable IopSio2 m_sio2;
         // IRQINFO and the STD data port change state on read.
         mutable IopSpu2 m_spu2;
+        const uint64_t *m_hostSpu2Clock = nullptr;
+        const uint64_t *m_hostSpu2Epoch = nullptr;
     };
 }
