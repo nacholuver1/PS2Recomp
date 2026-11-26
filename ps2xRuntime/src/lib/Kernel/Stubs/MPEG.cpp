@@ -493,6 +493,11 @@ namespace ps2_stubs
             uint32_t imageBufferAddr = 0u;
             bool sawInput = false;
             bool sawSequenceEnd = false;
+            // The video's sequence_end_code went into the decoder and its last pictures were
+            // flushed out. When those are served, the stream is over (libmpeg's sceMpegIsEnd).
+            bool videoSequenceEnded = false;
+            uint8_t videoTail[3] = {0u, 0u, 0u}; // last bytes fed, for a start code split over two packets
+            uint8_t videoTailSize = 0u;
             bool streamEnded = false;
             bool decoderFailed = false;
             uint64_t cdStreamGeneration = 0u;
@@ -563,6 +568,18 @@ namespace ps2_stubs
         };
 
         std::mutex g_mpeg_stub_mutex;
+
+        // PS2X_MPEG_END_LOG=1: how a movie stream ends (end codes, producer EOF, refused packets,
+        // picture fetches that find nothing).
+        bool mpegEndLog()
+        {
+            static const bool on = []()
+            {
+                const char *value = std::getenv("PS2X_MPEG_END_LOG");
+                return value && value[0] == '1';
+            }();
+            return on;
+        }
         constexpr uint32_t kMpegPictureWaitType = 1u;
         MpegStubState g_mpeg_stub_state;
 
@@ -1104,10 +1121,52 @@ namespace ps2_stubs
                 playback.decoderFailed = false;
                 playback.decoder.reset();
                 playback.decodedFrames.clear();
+                playback.videoSequenceEnded = false; // another sequence follows the end code
+                playback.videoTailSize = 0u;
             }
 
-            if (containsMpegSequenceEnd(data, size))
+            // The end code may be split over two packets: look at the joint as well.
+            bool sequenceEnd = containsMpegSequenceEnd(data, size);
+            if (!sequenceEnd && playback.videoTailSize != 0u)
             {
+                uint8_t joint[6];
+                size_t jointSize = 0u;
+                for (uint8_t i = 0u; i < playback.videoTailSize; ++i)
+                {
+                    joint[jointSize++] = playback.videoTail[i];
+                }
+                for (size_t i = 0u; i < std::min<size_t>(size, 3u); ++i)
+                {
+                    joint[jointSize++] = data[i];
+                }
+                sequenceEnd = containsMpegSequenceEnd(joint, jointSize);
+            }
+            {
+                uint8_t tail[6];
+                size_t tailSize = 0u;
+                for (uint8_t i = 0u; i < playback.videoTailSize; ++i)
+                {
+                    tail[tailSize++] = playback.videoTail[i];
+                }
+                for (size_t i = size > 3u ? size - 3u : 0u; i < size; ++i)
+                {
+                    tail[tailSize++] = data[i];
+                }
+                const size_t keep = std::min<size_t>(tailSize, 3u);
+                for (size_t i = 0u; i < keep; ++i)
+                {
+                    playback.videoTail[i] = tail[tailSize - keep + i];
+                }
+                playback.videoTailSize = static_cast<uint8_t>(keep);
+            }
+
+            if (sequenceEnd)
+            {
+                if (mpegEndLog() && !playback.sawSequenceEnd)
+                {
+                    std::cerr << "[mpeg:end] sequence end code in the video stream, frames_queued="
+                              << playback.decodedFrames.size() << std::endl;
+                }
                 playback.sawSequenceEnd = true;
                 playback.cdStreamGeneration = g_mpeg_stub_state.cdStreamGeneration;
             }
@@ -1128,6 +1187,16 @@ namespace ps2_stubs
 
             playback.videoSequenceSyncBuffer.clear();
             flushDecoderIfEnded(playback);
+            if (sequenceEnd && playback.decoder)
+            {
+                // The sequence is complete: get its last pictures out of the decoder now. A
+                // stream need not carry a program end code after it (Kessen II's opening movie
+                // has none, and its reads never reach the producer's end), so this is the only
+                // end mark some movies have. If another sequence follows, the drained decoder
+                // refuses its data and is made anew at the next sequence header.
+                playback.decoder->flush(playback.decodedFrames);
+                playback.videoSequenceEnded = true;
+            }
         }
 
         void erasePssPrefix(MpegPlaybackState &playback, size_t count)
@@ -1262,6 +1331,11 @@ namespace ps2_stubs
 
                 if (streamId == kMpegProgramEnd)
                 {
+                    if (mpegEndLog())
+                    {
+                        std::cerr << "[mpeg:end] program end code at stream byte " << playback.pssErasedTotal
+                                  << " frames_queued=" << playback.decodedFrames.size() << std::endl;
+                    }
                     playback.streamEnded = true;
                     playback.cdStreamGeneration = g_mpeg_stub_state.cdStreamGeneration;
                     flushDecoderIfEnded(playback);
@@ -1461,6 +1535,11 @@ namespace ps2_stubs
         {
             g_mpeg_stub_state.cdStreamEofPending = false;
             g_mpeg_stub_state.currentCdStreamEofSeen = true;
+            if (mpegEndLog())
+            {
+                std::cerr << "[mpeg:end] producer EOF: produced=" << g_mpeg_stub_state.cdStreamBytesProduced
+                          << " demuxed=" << g_mpeg_stub_state.cdStreamBytesDemuxed << std::endl;
+            }
             for (auto &[mpegAddr, playback] : g_mpeg_stub_state.playbackByMpeg)
             {
                 completedMpegIds.push_back(mpegAddr);
@@ -2126,6 +2205,12 @@ namespace ps2_stubs
         // sys word 0 is libmpeg's end-of-stream flag: sceMpegIsEnd returns it, and games link their own copy of
         // that function, so it must start cleared (the work area may hold anything).
         mpegGuestWrite32(rdram, uVar3 + 0x00, 0u);
+        // Words 4 and 8 as well (sceMpegReset clears all three). Games' own sceMpegIsRefBuffEmpty
+        // reads word 4: Kessen II creates its second movie's decoder over a work area that was
+        // used in between, the stale word said "pictures still held", and its end-of-movie test
+        // (input ring empty and no pictures held) never passed.
+        mpegGuestWrite32(rdram, uVar3 + 0x04, 0u);
+        mpegGuestWrite32(rdram, uVar3 + 0x08, 0u);
 
         const uint32_t a1_init = uVar3 + 0x118u;
         mpegGuestWrite32(rdram, puVar4 + 0x0, a1_init);
@@ -2229,6 +2314,28 @@ namespace ps2_stubs
             uint32_t callbacksRefused = 0u;
         };
 
+        // sys word 4 is what sceMpegIsRefBuffEmpty tests (zero = no pictures held), and games link
+        // their own copy of it. This HLE decodes ahead, so "held" means decoded pictures that
+        // have not been fetched yet. A game that ends a movie on "input ring empty and no
+        // pictures held" (Kessen II) would otherwise cut the last pictures off.
+        void publishMpegPicturesHeld(uint8_t *rdram, uint32_t mpegAddr, bool held)
+        {
+            uint8_t *base = getMemPtr(rdram, mpegAddr);
+            if (!base)
+            {
+                return;
+            }
+            const uint32_t sys = *reinterpret_cast<uint32_t *>(base + 0x40);
+            if (sys == 0u)
+            {
+                return;
+            }
+            if (uint8_t *word = getMemPtr(rdram, sys + 0x04u))
+            {
+                *reinterpret_cast<uint32_t *>(word) = held ? 1u : 0u;
+            }
+        }
+
         // PS2X_MPEG_IGNORE_STREAM_CALLBACK_RESULT=1: every packet counts as accepted, whatever
         // the game's stream callback returns (the behaviour before the result was honoured).
         bool mpegIgnoresStreamCallbackResult()
@@ -2241,7 +2348,7 @@ namespace ps2_stubs
             return ignore;
         }
 
-        void finishMpegDemux(R5900Context *ctx, PS2Runtime *runtime, const MpegDemuxCall &call, size_t consumed)
+        void finishMpegDemux(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, const MpegDemuxCall &call, size_t consumed)
         {
             std::vector<uint32_t> completedMpegIds;
             bool eofChanged = false;
@@ -2250,6 +2357,10 @@ namespace ps2_stubs
                 std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
                 recordCdStreamBytesDemuxedUnlocked(consumed, completedMpegIds, eofChanged);
                 decodedCount = getPlaybackState(call.mpegAddr).decodedFrames.size();
+            }
+            if (decodedCount != 0u)
+            {
+                publishMpegPicturesHeld(rdram, call.mpegAddr, true);
             }
 
             const bool currentStreamCompleted =
@@ -2337,6 +2448,17 @@ namespace ps2_stubs
 
                         // Refused: hand this packet, and what follows it in this call, back.
                         ++call->callbacksRefused;
+                        if (mpegEndLog())
+                        {
+                            static uint64_t s_refusals = 0u;
+                            const uint64_t n = ++s_refusals;
+                            if (n <= 20u || (n % 200u) == 0u)
+                            {
+                                const MpegStreamCallbackEvent &refused = pending->events[eventIndex];
+                                std::cerr << "[mpeg:end] refusal #" << n << " stream type " << refused.streamType
+                                          << " len=" << refused.len << " at stream byte " << pending->streamStart << std::endl;
+                            }
+                        }
                         size_t consumed = call->offered;
                         {
                             std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
@@ -2349,7 +2471,7 @@ namespace ps2_stubs
                                 consumed = static_cast<size_t>(std::min<uint64_t>(cut - call->inputStart, call->offered));
                             }
                         }
-                        finishMpegDemux(&parent, runtime, *call, consumed);
+                        finishMpegDemux(rdram, &parent, runtime, *call, consumed);
                     };
                     runtime->eeScheduler().invokeCurrent(std::move(invocation));
                 }
@@ -2374,7 +2496,7 @@ namespace ps2_stubs
             }
             if (!pending->active)
             {
-                finishMpegDemux(ctx, runtime, *call, call->offered);
+                finishMpegDemux(rdram, ctx, runtime, *call, call->offered);
                 return;
             }
             runMpegPacketCallbacks(rdram, ctx, runtime, call, pending, 0u, 0u);
@@ -2435,7 +2557,7 @@ namespace ps2_stubs
             if (!canInvoke)
             {
                 call->callbacksRun = static_cast<uint32_t>(queuedEvents.size());
-                finishMpegDemux(ctx, runtime, *call, call->offered);
+                finishMpegDemux(rdram, ctx, runtime, *call, call->offered);
                 for (const MpegStreamCallbackEvent &event : queuedEvents)
                 {
                     for (const MpegRegisteredCallback &callback : event.callbacks)
@@ -2641,6 +2763,8 @@ namespace ps2_stubs
         uint32_t height = kStubMovieHeight;
         uint32_t frameCount = 0u;
         bool haveFrame = false;
+        bool videoOver = false;
+        bool picturesHeld = false;
         MpegDecodedFrame frame;
         {
             std::unique_lock<std::mutex> lock(g_mpeg_stub_mutex);
@@ -2649,12 +2773,26 @@ namespace ps2_stubs
                 playback.decodedFrames.empty() &&
                 !g_mpeg_stub_state.currentCdStreamEofSeen &&
                 !playback.streamEnded &&
+                !playback.videoSequenceEnded &&
                 !playback.decoderFailed)
             {
                 MpegRegisteredCallback noData{};
                 const bool callNoData =
                     findMpegNoDataCallbackUnlocked(mpegAddr, noData) &&
                     !runtime->eeScheduler().hasInvocation(GuestInvocationKind::HleCall, kMpegNoDataInvocationTag);
+                if (mpegEndLog())
+                {
+                    static uint64_t s_emptyFetches = 0u;
+                    const uint64_t n = ++s_emptyFetches;
+                    if (n <= 5u || (n % 500u) == 0u)
+                    {
+                        std::cerr << "[mpeg:end] picture fetch #" << n << " found nothing: served=" << playback.picturesServed
+                                  << " seqEnd=" << playback.sawSequenceEnd << " buffered=" << playback.pssBuffer.size()
+                                  << " appended=" << playback.pssAppendedTotal << " noData=" << callNoData
+                                  << " produced=" << g_mpeg_stub_state.cdStreamBytesProduced
+                                  << " demuxed=" << g_mpeg_stub_state.cdStreamBytesDemuxed << std::endl;
+                    }
+                }
                 if (!callNoData && g_mpeg_stub_state.getPictureWaitTraceCount < 32u)
                 {
                     PS2_IF_AGRESSIVE_LOGS({
@@ -2733,6 +2871,7 @@ namespace ps2_stubs
                 playback.nextPictureTickQ32 = presentationTargetQ32 + frameIntervalQ32;
                 playback.presentationEndTickQ32 = playback.nextPictureTickQ32;
                 haveFrame = true;
+                videoOver = playback.videoSequenceEnded && playback.decodedFrames.empty();
                 if (g_mpeg_stub_state.pictureTraceCount < 32u)
                 {
                     PS2_IF_AGRESSIVE_LOGS({
@@ -2750,6 +2889,13 @@ namespace ps2_stubs
                 width = playback.width;
                 height = playback.height;
                 frameCount = playback.picturesServed;
+                videoOver = playback.videoSequenceEnded;
+            }
+            picturesHeld = !playback.decodedFrames.empty();
+            if (videoOver && mpegEndLog())
+            {
+                std::cerr << "[mpeg:end] last picture of the video sequence served (" << playback.picturesServed
+                          << " pictures): end word set" << std::endl;
             }
         }
 
@@ -2767,6 +2913,14 @@ namespace ps2_stubs
                 *reinterpret_cast<uint32_t *>(inner + 0xe4) = getRegU32(ctx, 6);
                 *reinterpret_cast<uint32_t *>(inner + 0xdc) = 0;
                 *reinterpret_cast<uint32_t *>(inner + 0xe0) = 0;
+                *reinterpret_cast<uint32_t *>(inner + 0x04) = picturesHeld ? 1u : 0u; // see publishMpegPicturesHeld
+                if (videoOver)
+                {
+                    // sys word 0 is what sceMpegIsEnd returns (games link their own copy). libmpeg
+                    // sets it when its decoder reaches the sequence end code, which is right
+                    // after the last picture.
+                    *reinterpret_cast<uint32_t *>(inner + 0x00) = 1u;
+                }
             }
         }
 

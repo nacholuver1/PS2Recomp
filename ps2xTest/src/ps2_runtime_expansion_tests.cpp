@@ -255,6 +255,45 @@ namespace
         ctx->pc = 0u;
     }
 
+    constexpr uint32_t kMpegHeldHandle = 0x00128000u;
+    constexpr uint32_t kMpegHeldWork = 0x00138000u;
+    constexpr uint32_t kMpegHeldImage = 0x00148000u;
+    constexpr uint32_t kMpegHeldMainPc = 0x00125120u;
+    constexpr uint32_t kMpegHeldSecondPc = 0x00125128u;
+    constexpr uint32_t kMpegHeldDonePc = 0x00125130u;
+    std::atomic<uint32_t> gMpegHeldAfterFirst{~0u};
+    std::atomic<uint32_t> gMpegHeldAfterSecond{~0u};
+
+    uint32_t readMpegHeldWord(uint8_t *rdram)
+    {
+        const uint32_t sys = Ps2FastRead32(rdram, kMpegHeldHandle + 0x40u);
+        return Ps2FastRead32(rdram, sys + 0x04u);
+    }
+
+    void testMpegHeldMain(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        setRegU32(*ctx, 4, kMpegHeldHandle);
+        setRegU32(*ctx, 5, kMpegHeldImage);
+        ctx->pc = kMpegHeldSecondPc;
+        ps2_stubs::sceMpegGetPicture(rdram, ctx, runtime);
+    }
+
+    void testMpegHeldSecond(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        gMpegHeldAfterFirst.store(readMpegHeldWord(rdram), std::memory_order_release);
+        setRegU32(*ctx, 4, kMpegHeldHandle);
+        setRegU32(*ctx, 5, kMpegHeldImage);
+        ctx->pc = kMpegHeldDonePc;
+        ps2_stubs::sceMpegGetPicture(rdram, ctx, runtime);
+    }
+
+    void testMpegHeldDone(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        gMpegHeldAfterSecond.store(readMpegHeldWord(rdram), std::memory_order_release);
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
     void testMpegNoDuplicateMain(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         setRegU32(*ctx, 4, kMpegNoDuplicateHandle);
@@ -1217,6 +1256,42 @@ void register_ps2_runtime_expansion_tests()
             t.Equals(sys, kWorkAddr, "mp->sys should point at the work area");
             t.Equals(Ps2FastRead32(rdram.data(), sys), 0u,
                      "a new decoder has not ended: games' own sceMpegIsEnd returns *mp->sys");
+            t.Equals(Ps2FastRead32(rdram.data(), sys + 0x04u), 0u,
+                     "a new decoder holds no pictures: games' own sceMpegIsRefBuffEmpty tests mp->sys[1]");
+            t.Equals(Ps2FastRead32(rdram.data(), sys + 0x08u), 0u,
+                     "sceMpegCreate should clear the third status word as sceMpegReset does");
+        });
+
+        tc.Run("sceMpegGetPicture keeps the pictures-held word current for games' own sceMpegIsRefBuffEmpty", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+            ps2_stubs::resetMpegStubState();
+            ps2_stubs::notifyMpegCdStreamStart();
+
+            R5900Context createCtx{};
+            setRegU32(createCtx, 4, kMpegHeldHandle);
+            setRegU32(createCtx, 5, kMpegHeldWork);
+            setRegU32(createCtx, 6, 0x2000u);
+            ps2_stubs::sceMpegCreate(rdram.data(), &createCtx, &runtime);
+            ps2_stubs::enqueueMpegDecodedFrameForTesting(kMpegHeldHandle);
+            ps2_stubs::enqueueMpegDecodedFrameForTesting(kMpegHeldHandle);
+
+            runtime.registerFunction(kMpegHeldMainPc, testMpegHeldMain);
+            runtime.registerFunction(kMpegHeldSecondPc, testMpegHeldSecond);
+            runtime.registerFunction(kMpegHeldDonePc, testMpegHeldDone);
+            gMpegHeldAfterFirst.store(~0u, std::memory_order_release);
+            gMpegHeldAfterSecond.store(~0u, std::memory_order_release);
+
+            R5900Context mainContext{};
+            mainContext.pc = kMpegHeldMainPc;
+            runtime.eeScheduler().reset(rdram.data(), mainContext);
+            runSchedulerWithWatchdog(runtime);
+
+            t.Equals(gMpegHeldAfterFirst.load(std::memory_order_acquire), 1u,
+                     "one decoded picture is still waiting after the first fetch");
+            t.Equals(gMpegHeldAfterSecond.load(std::memory_order_acquire), 0u,
+                     "no picture is held after the last one was fetched");
         });
 
         tc.Run("sceMpegGetPicture calls the NoData callback to feed a single-thread decoder", [](TestCase &t)
