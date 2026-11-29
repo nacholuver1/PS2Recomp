@@ -32,6 +32,11 @@
 #include <unordered_map>
 #include <sstream>
 
+#if defined(_WIN32) && !defined(_WINUSER_)
+// user32's MessageBoxA, declared here instead of including <windows.h> into the runtime.
+extern "C" __declspec(dllimport) int __stdcall MessageBoxA(void *, const char *, const char *, unsigned int);
+#endif
+
 namespace ps2_stubs
 {
     void resetSifState();
@@ -1484,6 +1489,44 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
             std::lock_guard<std::mutex> lock(s_missingFunctionLogMutex);
             std::cerr << oss.str() << std::endl;
         }
+    }
+
+    // PS2X_MISSING_TARGET_DUMP=<file>: on the first missing target, write all 32 GPRs (low 64 bits)
+    // to the log and the whole EE RAM to <file>, so a lock that needs a long play-through to reach
+    // can be read afterwards (overwritten stack, text buffers). The RAM is game data: local only.
+    if (breakOnce && rdram && ctx)
+    {
+        if (const char *dumpPath = std::getenv("PS2X_MISSING_TARGET_DUMP"); dumpPath && *dumpPath)
+        {
+            std::ostringstream regs;
+            regs << "[guest-branch:missing-target] gprs" << std::hex;
+            for (int i = 0; i < 32; ++i)
+                regs << " r" << std::dec << i << std::hex << "=0x"
+                     << static_cast<uint64_t>(_mm_cvtsi128_si64(ctx->r[i]));
+            std::FILE *f = std::fopen(dumpPath, "wb");
+            const bool written = f && std::fwrite(rdram, 1, PS2_RAM_SIZE, f) == PS2_RAM_SIZE;
+            const bool closed = f && std::fclose(f) == 0;
+            regs << std::dec << " ram_dump=" << dumpPath << (written && closed ? " written" : " FAILED");
+            std::cerr << regs.str() << std::endl;
+        }
+#if defined(_WIN32)
+        // Tell the player instead of leaving a silent black screen. Off with
+        // PS2X_MISSING_TARGET_DIALOG=0 (unattended runs). A detached thread: the game thread is
+        // stuck anyway, and the window stays usable for a screenshot.
+        const char *dialog = std::getenv("PS2X_MISSING_TARGET_DIALOG");
+        if (!dialog || std::strcmp(dialog, "0") != 0)
+        {
+            char text[512];
+            std::snprintf(text, sizeof(text),
+                          "The game reached code that was not recompiled, so it cannot go on.\n\n"
+                          "Jump from 0x%08X to 0x%08X.\n\n"
+                          "Please report this with the log; the details are in it.",
+                          sourcePc, targetPc);
+            std::thread([msg = std::string(text)]()
+                        { MessageBoxA(nullptr, msg.c_str(), "Kessen II PC: missing function", 0x30u /* MB_ICONWARNING */); })
+                .detach();
+        }
+#endif
     }
 
     if (breakOnce && policy == MissingFunctionPolicy::BreakOnce)
