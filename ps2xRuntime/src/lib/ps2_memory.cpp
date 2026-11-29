@@ -2176,6 +2176,15 @@ uint64_t ps2xDmaPerfNs() noexcept
 {
     return g_dmaPerfNs.load(std::memory_order_relaxed);
 }
+// The longest single send since the last call (reset by the call) and the number of sends longer than a
+// VBlank period (16.7 ms, total): a send has no checkpoint inside, so a VBlank due during one fires late.
+static std::atomic<uint64_t> g_dmaMaxSendNs{0};
+static std::atomic<uint64_t> g_dmaLongSends{0};
+void ps2xDmaSendPerf(uint64_t out[2]) noexcept
+{
+    out[0] = g_dmaMaxSendNs.exchange(0u, std::memory_order_relaxed);
+    out[1] = g_dmaLongSends.load(std::memory_order_relaxed);
+}
 
 namespace
 {
@@ -2192,10 +2201,18 @@ namespace
         ~DmaPerfScope()
         {
             if (enabled && --depth == 0u)
-                g_dmaPerfNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                                std::chrono::steady_clock::now() - start)
-                                                                .count()),
-                                      std::memory_order_relaxed);
+            {
+                const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                              std::chrono::steady_clock::now() - start)
+                                                              .count());
+                g_dmaPerfNs.fetch_add(ns, std::memory_order_relaxed);
+                if (ns > 16667000u)
+                    g_dmaLongSends.fetch_add(1u, std::memory_order_relaxed);
+                uint64_t seen = g_dmaMaxSendNs.load(std::memory_order_relaxed);
+                while (ns > seen && !g_dmaMaxSendNs.compare_exchange_weak(seen, ns, std::memory_order_relaxed))
+                {
+                }
+            }
         }
     };
 }

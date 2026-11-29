@@ -5,6 +5,8 @@
 #include "ps2_runtime_macros.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cassert>
 #include <cstring>
 #include <iostream>
@@ -25,6 +27,49 @@ namespace
         }();
         return enabled;
     }
+}
+
+// Speed diagnostics (Kessen II, 2026-11-29; PS2X_PERF_LOG=1): VBlanks re-anchored to "now" because they
+// fired more than a period late, the largest lateness seen, and host time the EE thread spent idle in the
+// scheduler's waits. Read from another host thread by ps2xEeSchedPerfCounters(); declared where it is used,
+// not in a header (runtime headers are compiled into the game code).
+static std::atomic<uint64_t> g_vblankReanchors{0};
+static std::atomic<uint64_t> g_vblankMaxLateNs{0};
+static std::atomic<uint64_t> g_eeIdleNs{0};
+// out[0] re-anchored VBlanks (total), out[1] largest lateness in ns since the last call (reset by the call),
+// out[2] idle ns (total).
+void ps2xEeSchedPerfCounters(uint64_t out[3]) noexcept
+{
+    out[0] = g_vblankReanchors.load(std::memory_order_relaxed);
+    out[1] = g_vblankMaxLateNs.exchange(0u, std::memory_order_relaxed);
+    out[2] = g_eeIdleNs.load(std::memory_order_relaxed);
+}
+
+namespace
+{
+    bool eeSchedPerfEnabled()
+    {
+        static const bool enabled = std::getenv("PS2X_PERF_LOG") != nullptr;
+        return enabled;
+    }
+
+    struct EeIdleScope
+    {
+        std::chrono::steady_clock::time_point start;
+        EeIdleScope()
+        {
+            if (eeSchedPerfEnabled())
+                start = std::chrono::steady_clock::now();
+        }
+        ~EeIdleScope()
+        {
+            if (eeSchedPerfEnabled())
+                g_eeIdleNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                               std::chrono::steady_clock::now() - start)
+                                                               .count()),
+                                     std::memory_order_relaxed);
+        }
+    };
 }
 
 namespace
@@ -1906,6 +1951,7 @@ void EeScheduler::processDueDeadlines()
 
             if (now < pacingDeadline)
             {
+                const EeIdleScope idle;
                 m_eventCv.wait_until(lock, pacingDeadline, [this]()
                                      { return !m_events.empty() ||
                                               m_stopRequested.load(std::memory_order_acquire); });
@@ -1958,7 +2004,20 @@ void EeScheduler::processDueDeadlines()
                 // backlog of past deadlines that fire back-to-back once the load drops, running
                 // the game faster than real time until the debt is repaid.
                 const auto now = std::chrono::steady_clock::now();
-                const auto hostBase = (now - scheduled.hostDeadline > kVBlankPeriod) ? now : scheduled.hostDeadline;
+                const auto late = now - scheduled.hostDeadline;
+                const auto hostBase = (late > kVBlankPeriod) ? now : scheduled.hostDeadline;
+                if (eeSchedPerfEnabled())
+                {
+                    if (late > kVBlankPeriod)
+                        g_vblankReanchors.fetch_add(1u, std::memory_order_relaxed);
+                    const uint64_t lateNs = late.count() > 0
+                                                ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(late).count())
+                                                : 0u;
+                    uint64_t seen = g_vblankMaxLateNs.load(std::memory_order_relaxed);
+                    while (lateNs > seen && !g_vblankMaxLateNs.compare_exchange_weak(seen, lateNs, std::memory_order_relaxed))
+                    {
+                    }
+                }
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               hostBase + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
@@ -2124,6 +2183,7 @@ void EeScheduler::waitForEvent()
     const bool hasTimerDeadline = timerCycles != std::numeric_limits<uint64_t>::max();
     if (m_deadlines.empty() && !hasTimerDeadline)
     {
+        const EeIdleScope idle;
         m_eventCv.wait(lock, [this]()
                        { return !m_events.empty() || m_stopRequested.load(std::memory_order_acquire); });
         return;
@@ -2155,9 +2215,13 @@ void EeScheduler::waitForEvent()
         }
     }
 
-    const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
-                                               { return !m_events.empty() ||
-                                                        m_stopRequested.load(std::memory_order_acquire); });
+    bool signaled = false;
+    {
+        const EeIdleScope idle;
+        signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
+                                        { return !m_events.empty() ||
+                                                 m_stopRequested.load(std::memory_order_acquire); });
+    }
     if (!signaled)
     {
         const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;
