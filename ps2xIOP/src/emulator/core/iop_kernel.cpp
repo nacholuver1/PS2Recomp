@@ -4,10 +4,13 @@
 #include "../iop_emulator_const.h"
 
 #include <algorithm>
+#include <array>
 #include <sstream>
 
 namespace ps2x::iop::detail
 {
+    std::string iopRecentRpcText(); // services/iop_rpc.cpp (diagnostic)
+
     namespace
     {
         uint32_t alignUp(uint32_t value, uint32_t alignment)
@@ -16,6 +19,46 @@ namespace ps2x::iop::detail
                 return value;
             const uint32_t mask = alignment - 1u;
             return (value + mask) & ~mask;
+        }
+
+        // Diagnostic (Kessen II save-load hang, 2026-11-29): WaitEventFlag calls that could not block
+        // because no IOP thread was current (RPC server functions run outside a thread) and so returned
+        // at once with an error. Printed on the [iop:describe] line. Plain counters: no I/O on the hot path.
+        struct EvfWaitFail
+        {
+            uint64_t count = 0;
+            int id = 0;
+            uint32_t want = 0;
+            uint32_t have = 0;
+            uint32_t ra = 0;
+            uint64_t pauseAck = 0; // waits for 0x80020000 (the sound driver's pause acknowledgement)
+            uint64_t pauseAckSatisfied = 0;
+            uint64_t pauseAckBlocked = 0;
+            uint32_t pauseAckBits[8] = {}; // flag bits seen by the first 8 pause-ack waits
+        };
+        EvfWaitFail g_evfWaitOutsideThread;
+
+        // Ring of operations on event flags touching the sound driver's pause handshake (request 0x10000,
+        // ack 0x20040, clear mask 0xfffcffff, wait 0x80020000, resume mask 0xffffffbf): op, value, bits
+        // before, current IOP thread (0 = none, i.e. an inline call) and caller.
+        struct FlagOp
+        {
+            char op = 0;
+            uint32_t value = 0;
+            uint32_t before = 0;
+            int thread = 0;
+            uint32_t ra = 0;
+        };
+        std::array<FlagOp, 16> g_flagOps{};
+        uint64_t g_flagOpCount = 0;
+        uint64_t g_staleAcks = 0; // ACK|PAUSED set while REQUEST is clear: the stale-read race
+        bool handshakeValue(char op, uint32_t v)
+        {
+            if (op == 'S')
+                return v == 0x10000u || v == 0x20040u;
+            if (op == 'C')
+                return v == 0xfffcffffu || v == 0xffffffbfu;
+            return v == 0x80020000u;
         }
     }
 
@@ -42,7 +85,6 @@ namespace ps2x::iop::detail
         {
             cpu.gpr[2] = static_cast<uint32_t>(value);
         };
-
         switch (ordinal)
         {
         case 4: // CreateThread
@@ -486,6 +528,17 @@ namespace ps2x::iop::detail
             o << " | flag " << std::dec << id << std::hex << "=0x" << e.bits;
         for (const auto &[id, s] : m_semaphores)
             o << " | sema " << std::dec << id << "=" << s.current << "/" << s.maximum;
+        const EvfWaitFail &f = g_evfWaitOutsideThread;
+        o << " | evf_wait_outside_thread=" << std::dec << f.count << std::hex << " last(id=" << std::dec << f.id
+          << std::hex << " want=0x" << f.want << " have=0x" << f.have << " ra=0x" << f.ra << ") pause_ack fail/ok/blocked=" << std::dec << f.pauseAck << "/" << f.pauseAckSatisfied << "/"
+          << f.pauseAckBlocked << " bits:" << std::hex << f.pauseAckBits[0] << "," << f.pauseAckBits[1] << "," << f.pauseAckBits[2] << ","
+          << f.pauseAckBits[3] << std::dec << " stale_acks=" << g_staleAcks << std::hex << " flagops:";
+        for (uint64_t i = g_flagOpCount > g_flagOps.size() ? g_flagOpCount - g_flagOps.size() : 0u; i < g_flagOpCount; ++i)
+        {
+            const FlagOp &r = g_flagOps[i % g_flagOps.size()];
+            o << " " << r.op << std::hex << r.value << "@" << r.before << "/t" << std::dec << r.thread << std::hex << "/ra" << r.ra;
+        }
+        o << std::dec << " rpc_recent:" << iopRecentRpcText();
         return o.str();
     }
 
@@ -581,6 +634,22 @@ namespace ps2x::iop::detail
             cpu.gpr[2] = static_cast<uint32_t>(value);
         };
 
+        {
+            const char op = (ordinal == 6 || ordinal == 7) ? 'S' : (ordinal == 8 || ordinal == 9) ? 'C' : ordinal == 10 ? 'W' : 0;
+            if (op != 0 && handshakeValue(op, cpu.gpr[5]))
+            {
+                const auto ev = m_eventFlags.find(static_cast<int>(cpu.gpr[4]));
+                FlagOp &r = g_flagOps[g_flagOpCount++ % g_flagOps.size()];
+                r.op = op;
+                r.value = cpu.gpr[5];
+                r.before = ev != m_eventFlags.end() ? ev->second.bits : 0u;
+                r.thread = m_currentThread != nullptr ? m_currentThread->id : 0;
+                r.ra = cpu.gpr[31];
+                if (op == 'S' && cpu.gpr[5] == 0x20040u && (r.before & 0x10000u) == 0u)
+                    ++g_staleAcks;
+            }
+        }
+
         switch (ordinal)
         {
         case 4:
@@ -647,6 +716,17 @@ namespace ps2x::iop::detail
             }
             const uint32_t bits = cpu.gpr[5];
             const uint32_t mode = cpu.gpr[6];
+            if (ordinal == 10 && bits == 0x80020000u)
+            {
+                const uint64_t k = g_evfWaitOutsideThread.pauseAck + g_evfWaitOutsideThread.pauseAckSatisfied +
+                                   g_evfWaitOutsideThread.pauseAckBlocked;
+                if (k < 8u)
+                    g_evfWaitOutsideThread.pauseAckBits[k] = event->second.bits;
+                if (eventSatisfied(event->second, bits, mode))
+                    ++g_evfWaitOutsideThread.pauseAckSatisfied;
+                else if (m_currentThread != nullptr)
+                    ++g_evfWaitOutsideThread.pauseAckBlocked;
+            }
             if (eventSatisfied(event->second, bits, mode))
             {
                 if (cpu.gpr[7] != 0u)
@@ -668,7 +748,16 @@ namespace ps2x::iop::detail
                 cpu.yielded = true;
             }
             else
+            {
+                ++g_evfWaitOutsideThread.count;
+                g_evfWaitOutsideThread.id = event->second.id;
+                g_evfWaitOutsideThread.want = bits;
+                g_evfWaitOutsideThread.have = event->second.bits;
+                g_evfWaitOutsideThread.ra = cpu.gpr[31];
+                if (bits == 0x80020000u)
+                    ++g_evfWaitOutsideThread.pauseAck;
                 setV0(-418);
+            }
             return true;
         }
         case 13:

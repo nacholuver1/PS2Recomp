@@ -10,9 +10,38 @@
 #include <cstring>
 #include <limits>
 #include <vector>
+#include <sstream>
+#include <string>
 
 namespace ps2x::iop::detail
 {
+    // Diagnostic (Kessen II save-load hang, 2026-11-29): the last RPC requests the IOP handled, in order
+    // (sid low byte : function number # back-to-back repeats), printed on the [iop:describe] line.
+    namespace
+    {
+        struct RecentRpc
+        {
+            uint32_t sid = 0;
+            uint32_t function = 0;
+            uint64_t seq = 0; // repeat count
+        };
+        std::array<RecentRpc, 24> g_recentRpc{};
+        uint64_t g_recentRpcSeq = 0;
+    }
+
+    std::string iopRecentRpcText()
+    {
+        std::ostringstream o;
+        o << std::hex;
+        const uint64_t n = g_recentRpcSeq;
+        const uint64_t first = n > g_recentRpc.size() ? n - g_recentRpc.size() : 0u;
+        for (uint64_t i = first; i < n; ++i)
+        {
+            const RecentRpc &r = g_recentRpc[i % g_recentRpc.size()];
+            o << " " << (r.sid & 0xFFu) << ":" << r.function << "#" << std::dec << r.seq << std::hex;
+        }
+        return o.str();
+    }
     IopRpcBridge::IopRpcBridge(IopHost &host, IopMemory &memory, IopKernel &kernel) noexcept
         : m_host(host), m_memory(memory), m_kernel(kernel)
     {
@@ -298,6 +327,19 @@ namespace ps2x::iop::detail
             return result;
 
         RpcServer &server = serverIt->second;
+        {
+            RecentRpc *last = g_recentRpcSeq != 0u ? &g_recentRpc[(g_recentRpcSeq - 1u) % g_recentRpc.size()] : nullptr;
+            if (last != nullptr && last->sid == request.sid && last->function == request.function)
+                ++last->seq; // back-to-back repeats (status polls) share one entry
+            else
+            {
+                RecentRpc &r = g_recentRpc[g_recentRpcSeq % g_recentRpc.size()];
+                r.sid = request.sid;
+                r.function = request.function;
+                r.seq = 1u;
+                ++g_recentRpcSeq;
+            }
+        }
         if (request.send.size != 0u && server.buffer != 0u)
         {
             const uint32_t copySize = std::min<uint32_t>(request.send.size, IopMemory::RamSize - std::min(server.buffer, IopMemory::RamSize));

@@ -503,6 +503,13 @@ namespace ps2x::iop::detail
                     const ImportDisposition disposition = dispatchImport(*import, cpu);
                     ++totalInstructions;
                     ++totalCycles;
+                    if (outsideWaitReady != nullptr && &cpu == outsideWaitThreadCpu && !outsideWaitWoke &&
+                        (*outsideWaitReady)())
+                    {
+                        // The thread just woke the waiting handler: the handler outranks it, so it runs now.
+                        outsideWaitWoke = true;
+                        cpu.yielded = true;
+                    }
                     if (disposition == ImportDisposition::JumpToGuest)
                         return true;
                     cpu.pc = cpu.gpr[31];
@@ -735,10 +742,15 @@ namespace ps2x::iop::detail
                         continue;
                     }
                     const uint64_t before = totalCycles;
+                    CpuState *const previousThreadCpu = outsideWaitThreadCpu;
+                    outsideWaitThreadCpu = &next->cpu;
                     runCpu(next->cpu, static_cast<uint32_t>(std::min<uint64_t>(kDefaultSlice, target - totalCycles)));
+                    outsideWaitThreadCpu = previousThreadCpu;
                     kernel.endTimeslice(*next, kThreadReturnSentinel);
                     if (totalCycles == before)
                         ++totalCycles;
+                    if (outsideWaitWoke && outsideWaitReady != nullptr)
+                        break;
                 }
             }
             catch (...)
@@ -797,6 +809,32 @@ namespace ps2x::iop::detail
             if (depth > 1u)
                 report("nested");
             uint64_t nextNote = started + kIopClockHz / 4u;
+            // PS2X_IOP_WAKE_PREEMPT=0 restores the old behaviour (re-check only between 2048-cycle slices,
+            // letting the waking thread run on past its wake-up call).
+            static const bool wakePreempt = []()
+            {
+                const char *v = std::getenv("PS2X_IOP_WAKE_PREEMPT");
+                return v == nullptr || v[0] != '0';
+            }();
+            const std::function<bool()> *const previousReady = outsideWaitReady;
+            const bool previousWoke = outsideWaitWoke;
+            if (wakePreempt)
+            {
+                outsideWaitReady = &ready;
+                outsideWaitWoke = false;
+            }
+            struct RestoreWait
+            {
+                const std::function<bool()> *&slot;
+                const std::function<bool()> *value;
+                bool &woke;
+                bool wokeValue;
+                ~RestoreWait()
+                {
+                    slot = value;
+                    woke = wokeValue;
+                }
+            } restoreWait{outsideWaitReady, previousReady, outsideWaitWoke, previousWoke};
             while (!ready() && totalCycles < giveUp)
             {
                 runCycles(wakeCycle != 0u ? std::min(kSliceCycles, std::max<uint64_t>(wakeCycle - totalCycles, 1u)) : kSliceCycles);
@@ -1036,6 +1074,13 @@ namespace ps2x::iop::detail
         uint64_t totalInstructions = 0;
         uint64_t eeCycleCarry = 0;
         CpuState *activeCpu = nullptr;
+        // An RPC handler waiting outside any thread (waitOutsideThread): its wait condition, and the CPU of
+        // the IOP thread now running inside that wait. When the running thread makes the condition true
+        // (SetEventFlag, SignalSema, ...), it is stopped right after that call and the handler resumes at
+        // once, as the server's own thread would preempt it on hardware.
+        const std::function<bool()> *outsideWaitReady = nullptr;
+        CpuState *outsideWaitThreadCpu = nullptr;
+        bool outsideWaitWoke = false;
         std::string lastError;
         bool servicingDmaInterrupts = false;
         bool servicingGuestCallbacks = false;
