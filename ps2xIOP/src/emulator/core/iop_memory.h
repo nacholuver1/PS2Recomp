@@ -86,6 +86,7 @@ namespace ps2x::iop::detail
             {
                 m_ram[phys] = value;
                 m_owned[phys] = 1u;
+                noteRamWrite(phys, value, 1u);
                 return;
             }
             write8Slow(address, value);
@@ -98,6 +99,7 @@ namespace ps2x::iop::detail
                 std::memcpy(m_ram.data() + phys, &value, sizeof(value));
                 m_owned[phys] = 1u;
                 m_owned[phys + 1u] = 1u;
+                noteRamWrite(phys, value, 2u);
                 return;
             }
             write16Slow(address, value);
@@ -109,6 +111,7 @@ namespace ps2x::iop::detail
             {
                 std::memcpy(m_ram.data() + phys, &value, sizeof(value));
                 std::memset(m_owned.data() + phys, 1, sizeof(value));
+                noteRamWrite(phys, value, 4u);
                 return;
             }
             write32Slow(address, value);
@@ -152,6 +155,29 @@ namespace ps2x::iop::detail
         bool attachMemoryCard(size_t port, const std::string &path);
         [[nodiscard]] std::span<const uint8_t> ram() const noexcept { return m_ram; }
 
+        // Poll-loop detection (iop_emulator.cpp). Every RAM write bumps ramWriteEpoch (guest stores, host
+        // copies, and the device paths that hold a pointer into RAM: SIO2 and SPU2 DMA), and every access
+        // that is not plain RAM (hardware registers, SPU2, SIO2, scratchpad) bumps nonRamAccessEpoch. While
+        // a journal is attached, each RAM write is also recorded as (address, size, value). A block write
+        // (writeRam, zeroRam) or a journal that grows past kWriteJournalLimit marks it overflowed instead:
+        // the journal then no longer says what was written.
+        struct WriteRecord
+        {
+            uint32_t phys = 0;
+            uint32_t size = 0;
+            uint64_t value = 0;
+            bool operator==(const WriteRecord &) const = default;
+        };
+        static constexpr size_t kWriteJournalLimit = 256u;
+        [[nodiscard]] uint64_t ramWriteEpoch() const noexcept { return m_ramWriteEpoch; }
+        [[nodiscard]] uint64_t nonRamAccessEpoch() const noexcept { return m_nonRamAccessEpoch; }
+        void setWriteJournal(std::vector<WriteRecord> *journal) noexcept
+        {
+            m_writeJournal = journal;
+            m_writeJournalOverflowed = false;
+        }
+        [[nodiscard]] bool writeJournalOverflowed() const noexcept { return m_writeJournalOverflowed; }
+
         [[nodiscard]] static uint32_t physicalAddress(uint32_t address) noexcept;
 
     private:
@@ -164,6 +190,14 @@ namespace ps2x::iop::detail
         [[nodiscard]] uint32_t readHardware32(uint32_t address) const;
         void writeHardware32(uint32_t address, uint32_t value);
         void markOwned(uint32_t address, size_t size);
+        void noteRamWrite(uint32_t phys, uint64_t value, uint32_t size) noexcept
+        {
+            ++m_ramWriteEpoch;
+            if (m_writeJournal != nullptr)
+                journalWrite(phys, value, size);
+        }
+        void journalWrite(uint32_t phys, uint64_t value, uint32_t size) noexcept;
+        void noteRamBlockWrite(uint32_t phys, size_t size) noexcept;
         void writeSio2(uint32_t address, uint32_t value);
         void runSio2Dma(uint32_t chcrAddress, uint32_t chcr);
         void queueInterrupt(int irq, uint64_t delayCycles);
@@ -183,6 +217,13 @@ namespace ps2x::iop::detail
         uint32_t m_interruptStatus = 0;
         uint32_t m_interruptMask = 0;
         uint32_t m_interruptControl = 1;
+        uint64_t m_ramWriteEpoch = 0;
+        mutable uint64_t m_nonRamAccessEpoch = 0;
+        std::vector<WriteRecord> *m_writeJournal = nullptr;
+        bool m_writeJournalOverflowed = false;
+        // Bit per SPU2 core: a host-SPU2 DMA from the SPU2 into IOP RAM is in flight (the host holds a
+        // pointer into RAM until it reports the end).
+        uint32_t m_hostSpu2DmaIntoRam = 0;
         std::deque<DmaStart> m_dmaStarts;
         // SIO2 data reads pop its FIFO, so the controller changes even on const reads.
         mutable IopSio2 m_sio2;

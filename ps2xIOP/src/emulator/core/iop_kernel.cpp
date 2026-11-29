@@ -516,6 +516,42 @@ namespace ps2x::iop::detail
         }
     }
 
+    void IopKernel::stateSnapshot(std::vector<uint64_t> &out) const
+    {
+        out.clear();
+        const auto mix = [&out](uint64_t value)
+        {
+            out.push_back(value);
+        };
+        for (const auto &[id, e] : m_eventFlags)
+        {
+            mix(static_cast<uint32_t>(id));
+            mix(e.bits);
+            mix(e.attr);
+            mix(e.option);
+        }
+        mix(0xFFFFFFFF00000001ull);
+        for (const auto &[id, s] : m_semaphores)
+        {
+            mix(static_cast<uint32_t>(id));
+            mix(static_cast<uint32_t>(s.current));
+            mix(static_cast<uint32_t>(s.maximum));
+        }
+        mix(0xFFFFFFFF00000002ull);
+        for (const auto &[id, t] : m_threads)
+        {
+            mix(static_cast<uint32_t>(id));
+            mix(static_cast<uint32_t>(t.state));
+            mix(t.priority);
+            mix(t.wakeCycle);
+            mix(static_cast<uint32_t>(t.waitId));
+            mix(t.waitBits);
+            mix(t.waitMode);
+            mix(t.waitResultAddress);
+            mix(static_cast<uint32_t>(t.wakeupCount));
+        }
+    }
+
     std::string IopKernel::describe() const
     {
         std::ostringstream o;

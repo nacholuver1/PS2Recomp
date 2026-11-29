@@ -20,6 +20,9 @@
 #include "iop_emulator_const.h"
 
 #include <algorithm>
+#include <vector>
+#include <iomanip>
+#include <chrono>
 #include <atomic>
 #include <cstdlib>
 #include <iostream>
@@ -49,10 +52,51 @@ std::string ps2xIopCallsCut()
     return text;
 }
 
+// Speed diagnostics (Kessen II, 2026-11-29; PS2X_PERF_LOG=1): the IOP runs inline on the EE thread, so
+// its interpreter's host time comes out of the game's. Totals since start, read from another host
+// thread by ps2xIopPerfCounters(): host nanoseconds inside runCycles (outermost call), IOP cycles
+// advanced, instructions interpreted, runCycles calls. The per-5-second line with the busy threads
+// and imports is printed from the IOP's own thread (Impl::perfReport).
+static std::atomic<uint64_t> g_iopPerfHostNs{0};
+static std::atomic<uint64_t> g_iopPerfCycles{0};
+static std::atomic<uint64_t> g_iopPerfInstructions{0};
+static std::atomic<uint64_t> g_iopPerfCalls{0};
+
+// Poll-loop fast-forward (see Impl::pollLoopAtImport): loops confirmed idle, skips made and IOP cycles
+// skipped, since start. Declared where it is used (tests, diagnostics).
+static std::atomic<uint64_t> g_iopPollConfirmations{0};
+static std::atomic<uint64_t> g_iopPollSkips{0};
+static std::atomic<uint64_t> g_iopPollSkippedCycles{0};
+
+void ps2xIopPollSkipCounters(uint64_t out[3]) noexcept
+{
+    out[0] = g_iopPollConfirmations.load(std::memory_order_relaxed);
+    out[1] = g_iopPollSkips.load(std::memory_order_relaxed);
+    out[2] = g_iopPollSkippedCycles.load(std::memory_order_relaxed);
+}
+
+void ps2xIopPerfCounters(uint64_t out[4]) noexcept
+{
+    out[0] = g_iopPerfHostNs.load(std::memory_order_relaxed);
+    out[1] = g_iopPerfCycles.load(std::memory_order_relaxed);
+    out[2] = g_iopPerfInstructions.load(std::memory_order_relaxed);
+    out[3] = g_iopPerfCalls.load(std::memory_order_relaxed);
+}
+
 namespace ps2x::iop::detail
 {
     namespace
     {
+        const bool g_iopPerfLog = std::getenv("PS2X_PERF_LOG") != nullptr;
+        // PS2X_IOP_POLL_SKIP=0 turns the poll-loop fast-forward off (every instruction is interpreted).
+        const bool g_iopPollSkip = []
+        {
+            const char *v = std::getenv("PS2X_IOP_POLL_SKIP");
+            return !(v != nullptr && v[0] == '0');
+        }();
+        // Imports allowed inside a loop pass that may be skipped: more of them than this before the pass
+        // returns to its anchor, and the anchor moves to the current call.
+        constexpr uint32_t kPollLoopMaxImports = 16u;
         constexpr uint32_t kRamSize = IopMemory::RamSize;
         constexpr uint32_t kKernelHeapBase = IopMemory::HeapBase;
         constexpr uint32_t kKernelHeapLimit = IopMemory::HeapLimit;
@@ -156,6 +200,8 @@ namespace ps2x::iop::detail
             pendingDmaInterrupts.clear();
             earliestDmaInterrupt = UINT64_MAX;
             pendingGuestCallbacks.clear();
+            resetPollLoop();
+            pollThread = nullptr;
             nextModuleId = 1;
             hostSpu2Epoch += totalCycles; // the host SPU2's clock keeps counting across IOP resets
             totalCycles = 0;
@@ -265,17 +311,148 @@ namespace ps2x::iop::detail
 
         bool checkInterrupt(CpuState &cpu)
         {
-            const uint32_t status = cpu.cop0[12];
-            if ((status & 1u) == 0u)
-                return false;
-            if ((status & 0x2u) != 0u)
-                return false;
-            const bool pending = memory.interruptControl() != 0u && (memory.interruptStatus() & memory.interruptMask()) != 0u;
-            if (!pending)
+            if (!interruptDeliverable(cpu))
                 return false;
             cpu.cop0[13] |= 0x400u;
             cpuCore.raiseException(cpu, 0u, cpu.pc, false);
             return true;
+        }
+
+        // The one test for "an interrupt would be taken now": checkInterrupt takes it, and the poll-loop
+        // skip refuses to jump while it holds.
+        [[nodiscard]] bool interruptDeliverable(const CpuState &cpu) const
+        {
+            const uint32_t status = cpu.cop0[12];
+            return (status & 1u) != 0u && (status & 0x2u) == 0u && memory.interruptControl() != 0u &&
+                   (memory.interruptStatus() & memory.interruptMask()) != 0u;
+        }
+
+        [[nodiscard]] static bool sameCpuState(const CpuState &a, const CpuState &b) noexcept
+        {
+            return a.gpr == b.gpr && a.hi == b.hi && a.lo == b.lo && a.pc == b.pc && a.cop0 == b.cop0 &&
+                   a.pendingLoad == b.pendingLoad &&
+                   (!a.pendingLoad || (a.pendingLoadReg == b.pendingLoadReg && a.pendingLoadValue == b.pendingLoadValue)) &&
+                   a.branchPending == b.branchPending && (!a.branchPending || a.branchTarget == b.branchTarget);
+        }
+
+        void resetPollLoop() noexcept
+        {
+            if (pollLoop.threadId == 0 && !pollLoop.confirmed)
+                return;
+            memory.setWriteJournal(nullptr);
+            pollLoop.threadId = 0;
+            pollLoop.passes = 0;
+            pollLoop.confirmed = false;
+            pollLoop.journal.clear();
+            pollLoop.previousJournal.clear();
+        }
+
+        void startPollPass(int threadId, const CpuState &cpu)
+        {
+            PollLoop &p = pollLoop;
+            p.threadId = threadId;
+            p.anchorStub = cpu.pc;
+            p.anchorRa = cpu.gpr[31];
+            p.anchorSp = cpu.gpr[29];
+            p.passes = 0;
+            p.importsInPass = 0;
+            p.cpu = cpu;
+            kernel.stateSnapshot(p.kernelState);
+            p.nonRamEpoch = memory.nonRamAccessEpoch();
+            p.outsideEpoch = pollOutsideEpoch;
+            p.confirmed = false;
+            p.journal.clear();
+            p.previousJournal.clear();
+            memory.setWriteJournal(&p.journal);
+        }
+
+        // Called for every import a thread is about to make (before it is dispatched). Returns true when
+        // the thread's loop has just been proven to change nothing: the caller ends the slice here, with
+        // the thread still at the import, and runCyclesBody skips ahead from then on.
+        [[nodiscard]] bool pollLoopAtImport(const IopImportCall &call, const CpuState &cpu)
+        {
+            PollLoop &p = pollLoop;
+            const bool pure = call.library == "thevent" &&
+                              (call.ordinal == 6u || call.ordinal == 8u || call.ordinal == 11u || call.ordinal == 13u);
+            if (!pure)
+            {
+                resetPollLoop();
+                return false;
+            }
+            const int id = pollThread->id;
+            if (p.confirmed || p.threadId != id || p.outsideEpoch != pollOutsideEpoch)
+            {
+                startPollPass(id, cpu);
+                return false;
+            }
+            if (cpu.pc != p.anchorStub || cpu.gpr[31] != p.anchorRa || cpu.gpr[29] != p.anchorSp)
+            {
+                if (++p.importsInPass > kPollLoopMaxImports)
+                    startPollPass(id, cpu);
+                return false;
+            }
+            // Back at the anchor: one pass done.
+            kernel.stateSnapshot(pollKernelScratch);
+            if (!sameCpuState(cpu, p.cpu) || pollKernelScratch != p.kernelState ||
+                memory.nonRamAccessEpoch() != p.nonRamEpoch || memory.writeJournalOverflowed())
+            {
+                startPollPass(id, cpu);
+                return false;
+            }
+            if (p.passes >= 1u && p.journal == p.previousJournal)
+            {
+                p.confirmed = true;
+                p.ramWriteEpoch = memory.ramWriteEpoch();
+                memory.setWriteJournal(nullptr);
+                g_iopPollConfirmations.fetch_add(1u, std::memory_order_relaxed);
+                return true;
+            }
+            ++p.passes;
+            p.importsInPass = 0;
+            p.previousJournal.swap(p.journal);
+            p.journal.clear();
+            return false;
+        }
+
+        // Whether the confirmed loop of `thread` would still find everything as it left it.
+        [[nodiscard]] bool pollLoopStillIdle(const IopThread &thread)
+        {
+            const PollLoop &p = pollLoop;
+            if (thread.id != p.threadId || memory.ramWriteEpoch() != p.ramWriteEpoch ||
+                pollOutsideEpoch != p.outsideEpoch || !sameCpuState(thread.cpu, p.cpu) ||
+                interruptDeliverable(thread.cpu))
+                return false;
+            kernel.stateSnapshot(pollKernelScratch);
+            return pollKernelScratch == p.kernelState;
+        }
+
+        // With nothing to run: the next cycle at which something can happen (a delayed thread, a DMA
+        // interrupt, a queued callback, a timer, the SPU2's next block or event), at most `target`.
+        [[nodiscard]] uint64_t nextIdleWake(uint64_t target)
+        {
+            uint64_t nextWake = kernel.nextWakeCycle(target);
+            for (const auto &[irq, completionCycle] : pendingDmaInterrupts)
+                nextWake = std::min(nextWake, completionCycle);
+            if (!pendingGuestCallbacks.empty())
+                nextWake = std::min(nextWake, pendingGuestCallbacks.begin()->first);
+            nextWake = timrman.nextEventCycle(nextWake);
+            // AutoDMA completions fall on SPU2 block boundaries; sleeping past them starves streams.
+            if (iopHasHostSpu2())
+            {
+                // The host SPU2 mixes in IOP time and raises IRQs as voices play: do not
+                // skip far past it.
+                const IopHostSpu2 &hostSpu2 = iopHostSpu2();
+                nextWake = std::min(nextWake, totalCycles + std::max<uint64_t>(hostSpu2.maxIdleStep, 1u));
+                if (hostSpu2.nextEvent)
+                {
+                    const uint64_t event = hostSpu2.nextEvent(hostSpu2.user);
+                    if (event != UINT64_MAX)
+                        nextWake = std::min(nextWake, event > hostSpu2Epoch ? event - hostSpu2Epoch : totalCycles + 1u);
+                }
+            }
+            else
+                nextWake = std::min(nextWake, spu2Cycle + static_cast<uint64_t>(memory.spu2FramesUntilBlock()) * IopSpu2::kCyclesPerSample);
+            return std::min(target, nextWake);
         }
 
         enum class ImportDisposition
@@ -287,6 +464,8 @@ namespace ps2x::iop::detail
 
         ImportDisposition dispatchImport(const IopImportCall &call, CpuState &cpu)
         {
+            if (g_iopPerfLog)
+                ++perfImports[{call.library, call.ordinal}];
             const uint32_t a0 = cpu.gpr[4];
             auto setV0 = [&](uint32_t value)
             {
@@ -492,7 +671,10 @@ namespace ps2x::iop::detail
                 return false;
             }
             if (checkInterrupt(cpu))
+            {
+                ++pollOutsideEpoch;
                 return true;
+            }
 
             // Import stubs are 'jr ra' followed by the ordinal; skip the registry for every other instruction.
             constexpr uint32_t kJrRa = 0x03E00008u;
@@ -500,6 +682,9 @@ namespace ps2x::iop::detail
             {
                 if (const auto import = imports.decode(cpu.pc))
                 {
+                    // A thread's poll loop proven idle: stop the slice at this import (not yet made).
+                    if (g_iopPollSkip && pollThread != nullptr && &cpu == &pollThread->cpu && pollLoopAtImport(*import, cpu))
+                        return false;
                     const ImportDisposition disposition = dispatchImport(*import, cpu);
                     ++totalInstructions;
                     ++totalCycles;
@@ -559,6 +744,7 @@ namespace ps2x::iop::detail
 
             const uint32_t depth = callDepth++;
             const CallDepthGuard depthGuard{callDepth};
+            ++pollOutsideEpoch;
             CpuState cpu{};
             cpu.pc = address;
             cpu.gpr[4] = a0;
@@ -583,7 +769,9 @@ namespace ps2x::iop::detail
                 cpu.gpr[29] = kCallStackBase - 32u;
             }
             cpu.gpr[31] = kCallReturnSentinel;
-            runCpu(cpu, budget);
+            const uint32_t ranOutside = runCpu(cpu, budget);
+            if (g_iopPerfLog && depth == 0u)
+                perfOutsideInstructions += ranOutside;
             if (cpu.pc != kCallReturnSentinel)
             {
                 // The budget ran out before the function returned: it was cut off mid-way.
@@ -692,6 +880,98 @@ namespace ps2x::iop::detail
 
         void runCycles(uint64_t cycles) noexcept
         {
+            if (!g_iopPerfLog)
+            {
+                runCyclesBody(cycles);
+                return;
+            }
+            const bool outermost = perfDepth++ == 0u;
+            const auto t0 = std::chrono::steady_clock::now();
+            const uint64_t cyclesBefore = totalCycles;
+            const uint64_t instructionsBefore = totalInstructions;
+            runCyclesBody(cycles);
+            --perfDepth;
+            if (!outermost)
+                return;
+            const auto t1 = std::chrono::steady_clock::now();
+            g_iopPerfHostNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()),
+                                      std::memory_order_relaxed);
+            g_iopPerfCycles.fetch_add(totalCycles - cyclesBefore, std::memory_order_relaxed);
+            g_iopPerfInstructions.fetch_add(totalInstructions - instructionsBefore, std::memory_order_relaxed);
+            g_iopPerfCalls.fetch_add(1u, std::memory_order_relaxed);
+            if (t1 - perfLastReport >= std::chrono::seconds(5))
+                perfReport(t1);
+        }
+
+        // One line per 5 s of host time: how much of the EE thread the IOP interpreter took, how much of
+        // the IOP's time a thread was running (busy) against idle time skipped, and who ran.
+        void perfReport(std::chrono::steady_clock::time_point now) noexcept
+        {
+            try
+            {
+                const double seconds = std::chrono::duration<double>(now - perfLastReport).count();
+                const uint64_t hostNs = g_iopPerfHostNs.load(std::memory_order_relaxed);
+                const uint64_t calls = g_iopPerfCalls.load(std::memory_order_relaxed);
+                const uint64_t cycles = totalCycles - perfLastCycles;
+                const uint64_t instructions = totalInstructions - perfLastInstructions;
+                std::ostringstream out;
+                out << "[perf:iop] host_share=" << std::fixed << std::setprecision(1)
+                    << 100.0 * static_cast<double>(hostNs - perfLastHostNs) / (seconds * 1e9) << "% iop_mhz="
+                    << std::setprecision(2) << static_cast<double>(cycles) / seconds / 1e6 << " instr_mips="
+                    << static_cast<double>(instructions) / seconds / 1e6 << " busy=" << std::setprecision(1)
+                    << (cycles ? 100.0 * static_cast<double>(instructions) / static_cast<double>(cycles) : 0.0)
+                    << "% calls/s=" << std::setprecision(0) << static_cast<double>(calls - perfLastCalls) / seconds
+                    << " outside_instr=" << perfOutsideInstructions;
+                {
+                    const uint64_t skips = g_iopPollSkips.load(std::memory_order_relaxed);
+                    const uint64_t skipped = g_iopPollSkippedCycles.load(std::memory_order_relaxed);
+                    out << " poll_skip=" << (g_iopPollSkip ? "on" : "off") << " skips/s=" << static_cast<double>(skips - pollLastSkips) / seconds
+                        << " skipped=" << std::setprecision(1)
+                        << (cycles ? 100.0 * static_cast<double>(skipped - pollLastSkippedCycles) / static_cast<double>(cycles) : 0.0)
+                        << "% confirmed=" << g_iopPollConfirmations.load(std::memory_order_relaxed);
+                    pollLastSkips = skips;
+                    pollLastSkippedCycles = skipped;
+                }
+                std::vector<std::pair<uint64_t, int>> order;
+                for (const auto &[id, t] : perfThreads)
+                    order.emplace_back(t.instructions, id);
+                std::sort(order.rbegin(), order.rend());
+                for (size_t i = 0; i < order.size() && i < 4u; ++i)
+                {
+                    const PerfThread &t = perfThreads[order[i].second];
+                    out << " | thread " << std::dec << order[i].second << " entry=0x" << std::hex << t.entry << std::dec
+                        << " instr=" << t.instructions << " slices=" << t.slices << " pcs";
+                    std::vector<std::pair<uint64_t, uint32_t>> pages;
+                    for (const auto &[page, n] : t.pcPages)
+                        pages.emplace_back(n, page);
+                    std::sort(pages.rbegin(), pages.rend());
+                    for (size_t k = 0; k < pages.size() && k < 4u; ++k)
+                        out << " 0x" << std::hex << (pages[k].second << 6) << std::dec << "x" << pages[k].first;
+                }
+                std::vector<std::pair<uint64_t, std::pair<std::string, uint16_t>>> calledMost;
+                for (const auto &[key, n] : perfImports)
+                    calledMost.emplace_back(n, key);
+                std::sort(calledMost.rbegin(), calledMost.rend());
+                out << " | imports";
+                for (size_t i = 0; i < calledMost.size() && i < 8u; ++i)
+                    out << " " << calledMost[i].second.first << ":" << calledMost[i].second.second << "x" << calledMost[i].first;
+                std::cerr << out.str() << std::endl;
+                perfLastReport = now;
+                perfLastCycles = totalCycles;
+                perfLastInstructions = totalInstructions;
+                perfLastHostNs = hostNs;
+                perfLastCalls = calls;
+                perfOutsideInstructions = 0u;
+                perfThreads.clear();
+                perfImports.clear();
+            }
+            catch (...)
+            {
+            }
+        }
+
+        void runCyclesBody(uint64_t cycles) noexcept
+        {
             try
             {
                 const uint64_t target = totalCycles + cycles;
@@ -716,36 +996,57 @@ namespace ps2x::iop::detail
                     IopThread *next = kernel.beginNextReady(totalCycles);
                     if (!next)
                     {
-                        uint64_t nextWake = kernel.nextWakeCycle(target);
-                        for (const auto &[irq, completionCycle] : pendingDmaInterrupts)
-                            nextWake = std::min(nextWake, completionCycle);
-                        if (!pendingGuestCallbacks.empty())
-                            nextWake = std::min(nextWake, pendingGuestCallbacks.begin()->first);
-                        nextWake = timrman.nextEventCycle(nextWake);
-                        // AutoDMA completions fall on SPU2 block boundaries; sleeping past them starves streams.
-                        if (iopHasHostSpu2())
-                        {
-                            // The host SPU2 mixes in IOP time and raises IRQs as voices play: do not
-                            // skip far past it.
-                            const IopHostSpu2 &hostSpu2 = iopHostSpu2();
-                            nextWake = std::min(nextWake, totalCycles + std::max<uint64_t>(hostSpu2.maxIdleStep, 1u));
-                            if (hostSpu2.nextEvent)
-                            {
-                                const uint64_t event = hostSpu2.nextEvent(hostSpu2.user);
-                                if (event != UINT64_MAX)
-                                    nextWake = std::min(nextWake, event > hostSpu2Epoch ? event - hostSpu2Epoch : totalCycles + 1u);
-                            }
-                        }
-                        else
-                            nextWake = std::min(nextWake, spu2Cycle + static_cast<uint64_t>(memory.spu2FramesUntilBlock()) * IopSpu2::kCyclesPerSample);
-                        totalCycles = std::max(totalCycles + 1u, std::min(target, nextWake));
+                        totalCycles = std::max(totalCycles + 1u, nextIdleWake(target));
                         continue;
                     }
+                    if (pollLoop.confirmed)
+                    {
+                        // Only the watched thread, and only while it is the one the scheduler picked: a
+                        // higher-priority thread that became ready runs, and the proof is void.
+                        if (next->id == pollLoop.threadId && pollLoopStillIdle(*next))
+                        {
+                            // The running thread's loop changes nothing: let IOP time pass without it.
+                            const uint64_t skipFrom = totalCycles;
+                            totalCycles = std::max(totalCycles + 1u, nextIdleWake(target));
+                            g_iopPollSkips.fetch_add(1u, std::memory_order_relaxed);
+                            g_iopPollSkippedCycles.fetch_add(totalCycles - skipFrom, std::memory_order_relaxed);
+                            kernel.endTimeslice(*next, kThreadReturnSentinel);
+                            continue;
+                        }
+                        resetPollLoop();
+                    }
+                    else if (pollLoop.threadId != 0 && next->id != pollLoop.threadId)
+                        resetPollLoop(); // another thread runs: the watched pass is void
                     const uint64_t before = totalCycles;
-                    CpuState *const previousThreadCpu = outsideWaitThreadCpu;
-                    outsideWaitThreadCpu = &next->cpu;
-                    runCpu(next->cpu, static_cast<uint32_t>(std::min<uint64_t>(kDefaultSlice, target - totalCycles)));
-                    outsideWaitThreadCpu = previousThreadCpu;
+                    // Restored on every way out of the slice, a throw included: a stale pointer would
+                    // outlive the thread it names.
+                    struct SliceGuard
+                    {
+                        CpuState *&threadCpu;
+                        CpuState *const previousThreadCpu;
+                        IopThread *&thread;
+                        IopThread *const previousThread;
+                        ~SliceGuard()
+                        {
+                            threadCpu = previousThreadCpu;
+                            thread = previousThread;
+                        }
+                    };
+                    uint32_t ran = 0u;
+                    {
+                        const SliceGuard sliceGuard{outsideWaitThreadCpu, outsideWaitThreadCpu, pollThread, pollThread};
+                        outsideWaitThreadCpu = &next->cpu;
+                        pollThread = next;
+                        ran = runCpu(next->cpu, static_cast<uint32_t>(std::min<uint64_t>(kDefaultSlice, target - totalCycles)));
+                    }
+                    if (g_iopPerfLog)
+                    {
+                        PerfThread &perf = perfThreads[next->id];
+                        perf.instructions += ran;
+                        ++perf.slices;
+                        perf.entry = next->entry;
+                        ++perf.pcPages[next->cpu.pc >> 6];
+                    }
                     kernel.endTimeslice(*next, kThreadReturnSentinel);
                     if (totalCycles == before)
                         ++totalCycles;
@@ -1073,6 +1374,68 @@ namespace ps2x::iop::detail
         std::vector<int16_t> spu2Output;
         uint64_t totalInstructions = 0;
         uint64_t eeCycleCarry = 0;
+        // Poll-loop fast-forward. The IOP is interpreted inline on the EE's host thread, and a guest
+        // thread that polls without ever blocking (a stream reader checking its ring buffer: harmless on
+        // hardware, where the IOP is its own CPU) makes the interpreter run every IOP cycle: 36.9 million
+        // instructions a second, most of a host core, taken from the game. When such a loop is proven to
+        // change nothing, the scheduler treats the thread like the idle path does (IOP time jumps to the
+        // next wake) until something it could observe changes. The thread stays the running one, so
+        // lower-priority threads still do not run, as on hardware.
+        //
+        // Proof (pollLoopAtImport), all required. A pass runs from one import call site (the anchor:
+        // stub, return address, stack pointer) back to the same site.
+        //  - Every import called in the pass depends only on kernel state (set / clear / poll / refer
+        //    event flag). Any other import ends the attempt: time, disc, I/O, waits and delays.
+        //  - No access outside plain RAM during the pass (hardware registers, SPU2, SIO2, scratchpad).
+        //  - No other guest code ran: no other thread's slice, no interrupt, no handler or callback.
+        //  - At the anchor the CPU state and the kernel state equal those of the previous visit,
+        //    for two passes in a row, and both passes wrote the same values to the same RAM addresses.
+        //    The second pass then started from the state the first one left and reproduced it, so every
+        //    further pass is the same: a fixed point.
+        // While skipping (pollLoopStillIdle), before every jump: no RAM write since (by anyone: handlers,
+        // other threads, host-side copies from the EE or the disc), kernel state and CPU state
+        // unchanged, no other guest code ran, no interrupt deliverable. Otherwise the thread runs for
+        // real again, and detection starts over.
+        struct PollLoop
+        {
+            int threadId = 0; // thread being watched; 0 = none
+            uint32_t anchorStub = 0;
+            uint32_t anchorRa = 0;
+            uint32_t anchorSp = 0;
+            uint32_t passes = 0; // complete passes that left CPU and kernel state unchanged
+            uint32_t importsInPass = 0;
+            CpuState cpu;
+            std::vector<uint64_t> kernelState; // IopKernel::stateSnapshot at the anchor
+            uint64_t nonRamEpoch = 0;
+            uint64_t outsideEpoch = 0;
+            std::vector<IopMemory::WriteRecord> journal;
+            std::vector<IopMemory::WriteRecord> previousJournal;
+            bool confirmed = false;
+            uint64_t ramWriteEpoch = 0; // at confirmation
+        };
+        PollLoop pollLoop;
+        IopThread *pollThread = nullptr; // the thread whose slice is running (runCyclesBody)
+        std::vector<uint64_t> pollKernelScratch;
+        uint64_t pollOutsideEpoch = 0;   // guest code that ran outside the watched thread's own passes
+        uint64_t pollLastSkips = 0;      // PS2X_PERF_LOG deltas
+        uint64_t pollLastSkippedCycles = 0;
+        // PS2X_PERF_LOG: what the interpreter spent its instructions on since the last line.
+        struct PerfThread
+        {
+            uint64_t instructions = 0;
+            uint64_t slices = 0;
+            uint32_t entry = 0;
+            std::map<uint32_t, uint64_t> pcPages; // pc >> 6 at each slice end -> slices
+        };
+        uint32_t perfDepth = 0;
+        std::chrono::steady_clock::time_point perfLastReport = std::chrono::steady_clock::now();
+        uint64_t perfLastCycles = 0;
+        uint64_t perfLastInstructions = 0;
+        uint64_t perfLastHostNs = 0;
+        uint64_t perfLastCalls = 0;
+        uint64_t perfOutsideInstructions = 0; // interrupt handlers, callbacks, RPC handlers (callFunction)
+        std::map<int, PerfThread> perfThreads;
+        std::map<std::pair<std::string, uint16_t>, uint64_t> perfImports;
         CpuState *activeCpu = nullptr;
         // An RPC handler waiting outside any thread (waitOutsideThread): its wait condition, and the CPU of
         // the IOP thread now running inside that wait. When the running thread makes the condition true

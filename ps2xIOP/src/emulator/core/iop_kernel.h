@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace ps2x::iop::detail
 {
@@ -90,6 +91,13 @@ namespace ps2x::iop::detail
         [[nodiscard]] bool semaphoreReady(int id) const;
         // Diagnostics: every thread with its state and wait, and every event flag's bits, on one line.
         [[nodiscard]] std::string describe() const;
+        // Everything a pure kernel call (set / clear / poll / refer event flag) can read or change, as
+        // plain values: each event flag's bits and attributes, each semaphore's count, each thread's
+        // state, priority, wait and wake-ups. The kernel keeps no waiter lists: a waiter is a thread whose
+        // state and wait fields say so, woken in thread-id order, which is the order written here. Equal
+        // snapshots at two moments mean no such call would act differently (poll-loop detection). `out` is
+        // cleared first.
+        void stateSnapshot(std::vector<uint64_t> &out) const;
 
     private:
         struct Semaphore

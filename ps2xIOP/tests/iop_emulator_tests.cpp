@@ -10,6 +10,8 @@
 #include <string_view>
 #include <vector>
 
+void ps2xIopPollSkipCounters(uint64_t out[3]) noexcept; // iop_emulator.cpp: loops confirmed idle, skips, cycles skipped
+
 namespace
 {
     using namespace ps2x::iop;
@@ -962,6 +964,122 @@ namespace
         std::memcpy(host.guest.data() + 0xF00u, handler, sizeof(handler));
     }
 
+    // Module start creates an event flag (id at 0x102E0) and a lowest-priority thread that polls without
+    // ever blocking, the way a stream reader checks its ring buffer: set a "busy" bit, refer the flag's
+    // status into 0x10400, clear the bit, then loop while the word at 0x102E4 is zero. When that word is
+    // set it stores 1 at 0x102E8 and sleeps.
+    //  - countPasses: each pass also increments the word at 0x102EC, so no two passes are alike.
+    //  - withWaker: a second, higher-priority thread delays 20 ms and then sets 0x102E4 itself.
+    void writePollLoopIrx(TestHost &host, uint32_t address, bool countPasses, bool withWaker)
+    {
+        constexpr uint32_t codeOffset = 0x100u;
+        constexpr uint32_t loadAddress = 0x00010000u;
+        constexpr uint32_t createThreadStub = loadAddress + 0x154u;
+        constexpr uint32_t startThreadStub = loadAddress + 0x15Cu;
+        constexpr uint32_t sleepThreadStub = loadAddress + 0x164u;
+        constexpr uint32_t delayThreadStub = loadAddress + 0x16Cu;
+        constexpr uint32_t createEventFlagStub = loadAddress + 0x194u;
+        constexpr uint32_t setEventFlagStub = loadAddress + 0x19Cu;
+        constexpr uint32_t clearEventFlagStub = loadAddress + 0x1A4u;
+        constexpr uint32_t referEventFlagStub = loadAddress + 0x1ACu;
+
+        ElfHeader header{};
+        header.ident[0] = 0x7Fu; header.ident[1] = 'E'; header.ident[2] = 'L'; header.ident[3] = 'F';
+        header.ident[4] = 1u; header.ident[5] = 1u; header.ident[6] = 1u;
+        header.type = 2u; header.machine = 8u; header.version = 1u;
+        header.entry = loadAddress; header.phoff = sizeof(ElfHeader);
+        header.ehsize = sizeof(ElfHeader); header.phentsize = sizeof(ProgramHeader); header.phnum = 1u;
+
+        ProgramHeader program{};
+        program.type = 1u; program.offset = codeOffset; program.vaddr = loadAddress; program.paddr = loadAddress;
+        program.filesz = 0x2E0u; program.memsz = 0x500u; program.flags = 7u; program.align = 4u;
+
+        const auto jal = [](uint32_t target) { return 0x0C000000u | ((target >> 2u) & 0x03FFFFFFu); };
+        std::vector<uint32_t> entry = {
+            0x27BDFFE0u, 0xAFBF001Cu,                 // addiu sp, -0x20; sw ra, 0x1c(sp)
+            0x3C040001u, 0x348401D4u,                 // a0 = event flag parameters
+            jal(createEventFlagStub), 0x00000000u,
+            0x3C080001u, 0xAD0202E0u,                 // [0x102E0] = flag id
+            0x3C040001u, 0x348401C0u,                 // a0 = poller thread parameters
+            jal(createThreadStub), 0x00000000u,
+            0x00402021u, 0x00002821u,                 // a0 = thread id, a1 = 0
+            jal(startThreadStub), 0x00000000u,
+        };
+        if (withWaker)
+        {
+            const uint32_t startWaker[] = {
+                0x3C040001u, 0x348401E0u,             // a0 = waker thread parameters
+                jal(createThreadStub), 0x00000000u,
+                0x00402021u, 0x00002821u,
+                jal(startThreadStub), 0x00000000u,
+            };
+            entry.insert(entry.end(), std::begin(startWaker), std::end(startWaker));
+        }
+        const uint32_t entryTail[] = {0x8FBF001Cu, 0x00001021u, 0x27BD0020u, 0x03E00008u, 0x00000000u};
+        entry.insert(entry.end(), std::begin(entryTail), std::end(entryTail));
+
+        const uint32_t poller[] = {
+            0x3C100001u,                              //  0: lui  s0, 1
+            0x8E0402E0u, 0x34058000u,                 //  1: a0 = flag id; a1 = 0x8000
+            jal(setEventFlagStub), 0x00000000u,       //  3
+            0x8E0402E0u, 0x36050400u,                 //  5: a0 = flag id; a1 = 0x10400
+            jal(referEventFlagStub), 0x00000000u,     //  7
+            0x8E0402E0u, 0x3C05FFFFu, 0x34A57FFFu,    //  9: a0 = flag id; a1 = ~0x8000
+            jal(clearEventFlagStub), 0x00000000u,     // 12
+            countPasses ? 0x8E0802ECu : 0u,           // 14: lw    t0, 0x2EC(s0)
+            0x00000000u,                              // 15: (load delay)
+            countPasses ? 0x25080001u : 0u,           // 16: addiu t0, t0, 1
+            countPasses ? 0xAE0802ECu : 0u,           // 17: sw    t0, 0x2EC(s0)
+            0x8E0902E4u, 0x00000000u,                 // 18: lw    t1, 0x2E4(s0); (load delay)
+            0x1120FFEBu, 0x00000000u,                 // 20: beq   t1, zero, 0
+            0x340A0001u, 0xAE0A02E8u,                 // 22: [0x102E8] = 1
+            jal(sleepThreadStub), 0x00000000u,        // 24
+            0x1000FFFDu, 0x00000000u,                 // 26: sleep again if woken
+        };
+        const uint32_t waker[] = {
+            0x34044E20u,                              // a0 = 20000 (us)
+            jal(delayThreadStub), 0x00000000u,
+            0x3C080001u, 0x34090001u, 0xAD0902E4u,    // [0x102E4] = 1
+            jal(sleepThreadStub), 0x00000000u,
+            0x1000FFFDu, 0x00000000u,
+        };
+        const uint32_t threadImports[] = {
+            0x41E00000u, 0u, 0x00000101u, 0x61626874u, 0x00006573u, // "thbase"
+            0x03E00008u, 0x24000004u,                                 // CreateThread
+            0x03E00008u, 0x24000006u,                                 // StartThread
+            0x03E00008u, 0x24000018u,                                 // SleepThread
+            0x03E00008u, 0x24000021u,                                 // DelayThread
+            0u, 0u,
+        };
+        const uint32_t eventImports[] = {
+            0x41E00000u, 0u, 0x00000101u, 0x76656874u, 0x00746E65u, // "thevent"
+            0x03E00008u, 0x24000004u,                                 // CreateEventFlag
+            0x03E00008u, 0x24000006u,                                 // SetEventFlag
+            0x03E00008u, 0x24000008u,                                 // ClearEventFlag
+            0x03E00008u, 0x2400000Du,                                 // ReferEventFlagStatus
+            0u, 0u,
+        };
+        const uint32_t pollerParameters[] = {0x02000000u, 0u, loadAddress + 0x200u, 0x800u, 0x78u};
+        const uint32_t eventParameters[] = {0u, 0u, 0u};
+        const uint32_t wakerParameters[] = {0x02000000u, 0u, loadAddress + 0x280u, 0x800u, 0x20u};
+
+        std::vector<uint8_t> segment(program.filesz, 0u);
+        const auto put = [&](uint32_t offset, const void *data, size_t size)
+        { std::memcpy(segment.data() + offset, data, size); };
+        put(0x000u, entry.data(), entry.size() * sizeof(uint32_t));
+        put(0x140u, threadImports, sizeof(threadImports));
+        put(0x180u, eventImports, sizeof(eventImports));
+        put(0x1C0u, pollerParameters, sizeof(pollerParameters));
+        put(0x1D4u, eventParameters, sizeof(eventParameters));
+        put(0x1E0u, wakerParameters, sizeof(wakerParameters));
+        put(0x200u, poller, sizeof(poller));
+        put(0x280u, waker, sizeof(waker));
+        std::memset(host.guest.data() + address, 0, codeOffset + 0x400u);
+        std::memcpy(host.guest.data() + address, &header, sizeof(header));
+        std::memcpy(host.guest.data() + address + sizeof(header), &program, sizeof(program));
+        std::memcpy(host.guest.data() + address + codeOffset, segment.data(), segment.size());
+    }
+
     void writeCdvdLifecycleIrx(TestHost &host, uint32_t address)
     {
         constexpr uint32_t codeOffset = 0x100u;
@@ -1487,6 +1605,65 @@ int main()
         { return message.find("unhandled import cdvdman:7") != std::string::npos; });
     if (!expect(!emittedUnhandledSeek,
                 "sceCdSeek still emitted an unhandled IOP import")) return 1;
+
+    // Poll-loop fast-forward: a thread that polls without blocking and changes nothing is not interpreted
+    // pass by pass; IOP time passes as in the idle path, and the thread reacts as soon as its inputs change.
+    {
+        const auto word = [&](uint32_t address)
+        {
+            uint32_t value = 0u;
+            (void)iop.readMemory(address, &value, sizeof(value));
+            return value;
+        };
+        constexpr uint64_t kIopCycles = 1000000u;
+        uint64_t before[3] = {};
+        uint64_t after[3] = {};
+
+        iop.reset();
+        writePollLoopIrx(host, 0x100u, false, false);
+        if (!expect(iop.loadModuleBuffer(0x100u).startResult == 0, "Poll-loop module did not start")) return 1;
+        ps2xIopPollSkipCounters(before);
+        const DebugSnapshot pollStart = iop.debugSnapshot();
+        iop.runEeCycles(8u * kIopCycles);
+        const DebugSnapshot pollEnd = iop.debugSnapshot();
+        ps2xIopPollSkipCounters(after);
+        if (!expect(pollEnd.emulatorCycles - pollStart.emulatorCycles >= kIopCycles,
+                    "IOP time did not pass while a poll loop was skipped")) return 1;
+        if (!expect(after[0] > before[0] && after[2] - before[2] > kIopCycles * 9u / 10u,
+                    "A poll loop that changes nothing was not fast-forwarded")) return 1;
+        if (!expect(pollEnd.emulatorInstructions - pollStart.emulatorInstructions < kIopCycles / 10u,
+                    "A fast-forwarded poll loop was still interpreted")) return 1;
+        if (!expect(word(0x000102E8u) == 0u, "The poll loop ended without its exit condition")) return 1;
+        // A host-side write to the word the loop reads (as an EE-to-IOP copy would make) must end the skip.
+        const uint32_t one = 1u;
+        if (!expect(iop.writeMemory(0x000102E4u, &one, sizeof(one)), "Could not write the poll loop's exit word")) return 1;
+        iop.runEeCycles(8u * 2000u);
+        if (!expect(word(0x000102E8u) == 1u, "A skipped poll loop did not see its input change")) return 1;
+
+        // A loop whose passes differ (a counter in RAM) is real work: every pass must run.
+        iop.reset();
+        writePollLoopIrx(host, 0x100u, true, false);
+        if (!expect(iop.loadModuleBuffer(0x100u).startResult == 0, "Counting poll-loop module did not start")) return 1;
+        ps2xIopPollSkipCounters(before);
+        iop.runEeCycles(8u * kIopCycles);
+        ps2xIopPollSkipCounters(after);
+        if (!expect(after[0] == before[0] && after[1] == before[1], "A loop that counts its passes was fast-forwarded")) return 1;
+        if (!expect(word(0x000102ECu) > kIopCycles / 40u, "The counting loop did not run all its passes")) return 1;
+
+        // A higher-priority thread whose delay ends during the skip must preempt the poller on time, and
+        // the poller must then see what that thread changed.
+        iop.reset();
+        writePollLoopIrx(host, 0x100u, false, true);
+        if (!expect(iop.loadModuleBuffer(0x100u).startResult == 0, "Poll-loop module with a waker did not start")) return 1;
+        ps2xIopPollSkipCounters(before);
+        iop.runEeCycles(8u * 368640u); // 10 ms of IOP time: the waker's 20 ms delay has not ended
+        if (!expect(word(0x000102E4u) == 0u && word(0x000102E8u) == 0u, "The waker ran before its delay ended")) return 1;
+        iop.runEeCycles(8u * 2u * 368640u); // 30 ms in all
+        ps2xIopPollSkipCounters(after);
+        if (!expect(word(0x000102E4u) == 1u, "A delayed thread did not wake while a poll loop was skipped")) return 1;
+        if (!expect(word(0x000102E8u) == 1u, "The poll loop did not see the change another thread made")) return 1;
+        if (!expect(after[2] > before[2], "The poll loop beside a delayed thread was not fast-forwarded")) return 1;
+    }
 
     // loadcore hands module entries (argc, argv), not the raw SIF argument block.
     iop.reset();
