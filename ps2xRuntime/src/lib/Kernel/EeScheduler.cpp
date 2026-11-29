@@ -10,6 +10,22 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <cstdio>
+#include <cstdlib>
+
+namespace
+{
+    // PS2X_EE_TIMER_LOG=1: EE timer interrupt causes (9-12) being masked, unmasked, dispatched or dropped.
+    bool eeTimerLogEnabled()
+    {
+        static const bool enabled = []
+        {
+            const char *value = std::getenv("PS2X_EE_TIMER_LOG");
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        }();
+        return enabled;
+    }
+}
 
 namespace
 {
@@ -1315,6 +1331,11 @@ int EeScheduler::setIrqHandlerEnabled(bool dmac, int id, bool enabled)
 int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
 {
     assertExecutor();
+    if (!dmac && cause >= 9u && cause <= 12u && eeTimerLogEnabled())
+    {
+        std::fprintf(stderr, "[ee-timer] %s cause=%u ee_cycle=%llu\n", enabled ? "EnableIntc" : "DisableIntc", cause,
+                     static_cast<unsigned long long>(m_eeCycle));
+    }
     if (cause < 32u)
     {
         uint32_t &mask = dmac ? m_enabledDmacMask : m_enabledIntcMask;
@@ -1334,8 +1355,12 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
 {
     assertExecutor();
     const uint32_t mask = dmac ? m_enabledDmacMask : m_enabledIntcMask;
+    const bool logTimer = !dmac && cause >= 9u && cause <= 12u && eeTimerLogEnabled();
     if (cause < 32u && (mask & (1u << cause)) == 0u)
     {
+        if (logTimer)
+            std::fprintf(stderr, "[ee-timer] DROPPED cause=%u (masked) ee_cycle=%llu\n", cause,
+                         static_cast<unsigned long long>(m_eeCycle));
         return;
     }
     const auto &handlers = dmac ? m_dmacHandlers : m_intcHandlers;
@@ -1351,6 +1376,9 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
     }
     std::sort(matching.begin(), matching.end(), [](const EeIrqHandler &left, const EeIrqHandler &right)
               { return left.order < right.order; });
+    if (logTimer)
+        std::fprintf(stderr, "[ee-timer] dispatch cause=%u handlers=%zu ee_cycle=%llu\n", cause, matching.size(),
+                     static_cast<unsigned long long>(m_eeCycle));
     for (const EeIrqHandler &handler : matching)
     {
         GuestInvocation invocation{};

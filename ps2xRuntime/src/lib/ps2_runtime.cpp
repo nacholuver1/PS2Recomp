@@ -736,8 +736,18 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
     m_iopSubsystem->onSifTransfer(transfer);
 }
 
+// EE cycles handed to the IOP so far (it runs one cycle per eight). Diagnostics only: the app reads
+// it from its watchdog thread to set IOP time against host time (declared there, not in the header,
+// so adding it does not rebuild the generated code).
+static std::atomic<uint64_t> g_iopEeCyclesGiven{0};
+uint64_t ps2xIopEeCyclesGiven() noexcept
+{
+    return g_iopEeCyclesGiven.load(std::memory_order_relaxed);
+}
+
 void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
 {
+    g_iopEeCyclesGiven.fetch_add(eeCycles, std::memory_order_relaxed);
     m_iopSubsystem->runEeCycles(eeCycles);
 }
 

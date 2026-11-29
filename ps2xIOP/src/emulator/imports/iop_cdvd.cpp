@@ -7,6 +7,8 @@
 #include "ps2x/iop/ps2_path.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <array>
 #include <cctype>
@@ -682,6 +684,24 @@ namespace ps2x::iop::detail
             return host.readHostFile(node->handle, offset, destination, wanted, bytesRead) && bytesRead == wanted;
         }
 
+        // PS2X_IOP_CD_LOG=1: report every failed IOP-side sceCdRead (silent while reads succeed, so it
+        // does not change timing): sector, count, destination and which check failed.
+        static void logReadFailure(const char *why, uint32_t lsn, uint32_t sectors, uint32_t destination)
+        {
+            static const bool enabled = []
+            {
+                const char *v = std::getenv("PS2X_IOP_CD_LOG");
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
+            }();
+            static uint32_t reports = 0u;
+            if (enabled && reports < 200u)
+            {
+                ++reports;
+                std::fprintf(stderr, "[iop-cd] read FAILED (%s) lsn=0x%X sectors=%u dest=0x%X\n", why, lsn, sectors,
+                             destination);
+            }
+        }
+
         bool readSectors(uint32_t lsn, uint32_t sectors, uint32_t destination)
         {
             if (sectors == 0u)
@@ -692,6 +712,7 @@ namespace ps2x::iop::detail
             const uint64_t byteCount64 = static_cast<uint64_t>(sectors) * kSectorSize;
             if (byteCount64 > IopMemory::RamSize || !memory.ownsRamRange(destination, static_cast<size_t>(byteCount64)))
             {
+                logReadFailure("destination outside IOP RAM", lsn, sectors, destination);
                 lastError = kCdvdErrorRead;
                 return false;
             }
@@ -731,6 +752,7 @@ namespace ps2x::iop::detail
 
             if (!read || !memory.writeRam(destination, bytes.data(), bytes.size()))
             {
+                logReadFailure(read ? "writeRam" : "disc image read", lsn, sectors, destination);
                 lastError = kCdvdErrorRead;
                 return false;
             }

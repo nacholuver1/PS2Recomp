@@ -3,6 +3,9 @@
 #include "MPEG.h"
 #include "runtime/ee_scheduler.h"
 
+#include <chrono>
+#include <thread>
+
 namespace ps2_stubs
 {
     namespace
@@ -30,6 +33,85 @@ namespace ps2_stubs
 
         uint32_t g_cdStReadTraceCount = 0u;
         CdStreamTimingState g_cdStreamTiming;
+
+        // Experiments for games whose loaders depend on libcdvd's asynchronous behaviour (Kessen II's
+        // save-load hang, 2026-11-29). Both off by default; reads still complete inside sceCdRead.
+        //   PS2X_CD_CALLBACK=1   sceCdCallback keeps the game's function (returning the previous one)
+        //                        and each successful sceCdRead queues it as an interrupt-style
+        //                        invocation with a0 = 1 (SCECdFuncRead).
+        //   PS2X_CD_SYNC_BUSY=1  after each successful sceCdRead, the first sceCdSync(1) answers 1
+        //                        (busy) once; any later or blocking sceCdSync answers 0.
+        bool cdEnvSwitch(const char *name)
+        {
+            const char *value = std::getenv(name);
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        }
+
+        bool cdCallbackEnabled()
+        {
+            static const bool enabled = cdEnvSwitch("PS2X_CD_CALLBACK");
+            return enabled;
+        }
+
+        bool cdSyncBusyEnabled()
+        {
+            static const bool enabled = cdEnvSwitch("PS2X_CD_SYNC_BUSY");
+            return enabled;
+        }
+
+        //   PS2X_CD_KEEP_STREAM=1  while a stream runs (sceCdStStart until sceCdStStop), sceCdSearchFile
+        //                        and the file reads leave the stream's read position and end alone; the
+        //                        real drive interleaves file commands with the stream and resumes it.
+        bool cdKeepStream()
+        {
+            static const bool enabled = cdEnvSwitch("PS2X_CD_KEEP_STREAM");
+            return enabled && g_cdStreamTiming.active;
+        }
+
+        uint32_t g_cdCallbackFunction = 0u;
+        bool g_cdSyncBusyPending = false;
+
+        //   PS2X_CD_READ_US_PER_SECTOR=N  each successful sceCdRead holds the EE thread for N us of host
+        //                        time per sector (4x DVD: about 370). Host catch-up turns it into guest
+        //                        time, so the read "takes" drive time. Crude test of read latency.
+        uint32_t cdReadMicrosPerSector()
+        {
+            static const uint32_t value = []
+            {
+                const char *v = std::getenv("PS2X_CD_READ_US_PER_SECTOR");
+                return v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 0u;
+            }();
+            return value;
+        }
+
+        void cdReadCompleted(R5900Context *ctx, PS2Runtime *runtime, uint32_t sectors)
+        {
+            if (const uint32_t us = cdReadMicrosPerSector(); us != 0u && sectors != 0u)
+            {
+                const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(uint64_t(us) * sectors);
+                while (std::chrono::steady_clock::now() < until)
+                {
+                    std::this_thread::yield();
+                }
+            }
+            if (cdSyncBusyEnabled())
+            {
+                g_cdSyncBusyPending = true;
+            }
+            if (!cdCallbackEnabled() || runtime == nullptr || g_cdCallbackFunction == 0u ||
+                !runtime->hasFunction(g_cdCallbackFunction))
+            {
+                return;
+            }
+            GuestInvocation callback{};
+            callback.kind = GuestInvocationKind::Interrupt;
+            callback.context.pc = g_cdCallbackFunction;
+            SET_GPR_U32(&callback.context, 4, 1u); // SCECdFuncRead
+            SET_GPR_U32(&callback.context, 28, getRegU32(ctx, 28));
+            SET_GPR_U32(&callback.context, 29, 0u);
+            SET_GPR_U32(&callback.context, 31, 0u);
+            runtime->eeScheduler().queueInvocation(std::move(callback));
+        }
 
         uint64_t currentCdStreamTick(PS2Runtime *runtime)
         {
@@ -315,8 +397,10 @@ namespace ps2_stubs
 
         if (ok)
         {
-            g_cdStreamingLbn = selected.lbn + selected.sectors;
+            if (!cdKeepStream())
+                g_cdStreamingLbn = selected.lbn + selected.sectors;
             setReturnS32(ctx, 1); // command accepted/success
+            cdReadCompleted(ctx, runtime, selected.sectors);
             return;
         }
 
@@ -325,7 +409,11 @@ namespace ps2_stubs
 
     void sceCdSync(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        setReturnS32(ctx, 0); // 0 = completed/not busy
+        // Mode 1 polls; mode 0 blocks until the drive is idle (reads already finished here).
+        const bool poll = getRegU32(ctx, 4) == 1u;
+        const bool busyOnce = poll && g_cdSyncBusyPending;
+        g_cdSyncBusyPending = false;
+        setReturnS32(ctx, busyOnce ? 1 : 0); // 0 = completed/not busy
     }
 
     void sceCdGetError(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -355,7 +443,17 @@ namespace ps2_stubs
 
     void sceCdCallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        setReturnS32(ctx, 0);
+        // libcdvd returns the previously registered function.
+        const uint32_t previous = g_cdCallbackFunction;
+        g_cdCallbackFunction = getRegU32(ctx, 4);
+        static uint32_t logged = 0u;
+        if ((cdCallbackEnabled() || cdSyncBusyEnabled()) && logged < 8u)
+        {
+            ++logged;
+            std::cerr << "[sceCdCallback] func=0x" << std::hex << g_cdCallbackFunction << " previous=0x" << previous
+                      << " ra=0x" << getRegU32(ctx, 31) << std::dec << std::endl;
+        }
+        setReturnS32(ctx, cdCallbackEnabled() ? static_cast<int32_t>(previous) : 0);
     }
 
     void sceCdChangeThreadPriority(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -501,7 +599,8 @@ namespace ps2_stubs
                 break;
             }
 
-            g_cdStreamingLbn = lbn + sectors;
+            if (!cdKeepStream())
+                g_cdStreamingLbn = lbn + sectors;
         }
 
         setReturnS32(ctx, ok ? 1 : 0);
@@ -553,7 +652,7 @@ namespace ps2_stubs
             std::cerr << "[sceCdReadIOPm] failed lbn=0x" << std::hex << lbn << " sectors=0x" << sectors
                       << " iopBuffer=0x" << iopBuffer << std::dec << std::endl;
         }
-        if (ok)
+        if (ok && !cdKeepStream())
             g_cdStreamingLbn = lbn + sectors;
         setReturnS32(ctx, ok ? 1 : 0);
     }
@@ -651,8 +750,11 @@ namespace ps2_stubs
             return;
         }
 
-        g_cdStreamingLbn = resolvedEntry.baseLbn;
-        g_cdStreamingEndLbn = resolvedEntry.baseLbn + resolvedEntry.sectors;
+        if (!cdKeepStream())
+        {
+            g_cdStreamingLbn = resolvedEntry.baseLbn;
+            g_cdStreamingEndLbn = resolvedEntry.baseLbn + resolvedEntry.sectors;
+        }
         if (shouldTrace)
         {
             RUNTIME_LOG("[sceCdSearchFile:ok] path=\"" << sanitizeForLog(path)

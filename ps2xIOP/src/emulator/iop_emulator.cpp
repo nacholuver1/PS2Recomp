@@ -30,6 +30,24 @@
 #include <span>
 #include <sstream>
 #include <utility>
+#include <cstdio>
+#include <string>
+
+// Diagnostics (Kessen II, 2026-11-29): guest calls (interrupt handlers, callbacks, RPC handlers) whose
+// instruction budget ran out before they returned, so they were cut off mid-way. Read from another
+// host thread by ps2xIopCallsCut().
+static std::atomic<uint64_t> g_iopCallsCut{0};
+static std::atomic<uint32_t> g_iopLastCutAddress{0};
+static std::atomic<uint32_t> g_iopLastCutPc{0};
+
+std::string ps2xIopCallsCut()
+{
+    char text[96];
+    std::snprintf(text, sizeof(text), "%llu last=0x%X@pc0x%X",
+                  static_cast<unsigned long long>(g_iopCallsCut.load(std::memory_order_relaxed)),
+                  g_iopLastCutAddress.load(std::memory_order_relaxed), g_iopLastCutPc.load(std::memory_order_relaxed));
+    return text;
+}
 
 namespace ps2x::iop::detail
 {
@@ -559,6 +577,13 @@ namespace ps2x::iop::detail
             }
             cpu.gpr[31] = kCallReturnSentinel;
             runCpu(cpu, budget);
+            if (cpu.pc != kCallReturnSentinel)
+            {
+                // The budget ran out before the function returned: it was cut off mid-way.
+                g_iopCallsCut.fetch_add(1, std::memory_order_relaxed);
+                g_iopLastCutAddress.store(address, std::memory_order_relaxed);
+                g_iopLastCutPc.store(cpu.pc, std::memory_order_relaxed);
+            }
             return cpu.gpr[2];
         }
 
@@ -663,6 +688,18 @@ namespace ps2x::iop::detail
             try
             {
                 const uint64_t target = totalCycles + cycles;
+                // PS2X_IOP_DESCRIBE_EVERY=N: print the IOP kernel state (threads, semaphores, event
+                // flags, timers) every N seconds of IOP time, from the IOP's own thread.
+                static const uint64_t describeEvery = []
+                {
+                    const char *v = std::getenv("PS2X_IOP_DESCRIBE_EVERY");
+                    return v != nullptr ? std::strtoull(v, nullptr, 10) * static_cast<uint64_t>(kIopClockHz) : 0ull;
+                }();
+                if (describeEvery != 0u && totalCycles >= nextDescribeCycle)
+                {
+                    nextDescribeCycle = totalCycles + describeEvery;
+                    std::cerr << "[iop:describe] cycle=" << totalCycles << kernel.describe() << std::endl;
+                }
                 while (totalCycles < target)
                 {
                     advanceSpu2();
@@ -993,6 +1030,7 @@ namespace ps2x::iop::detail
         uint32_t nextModuleId = 1;
         uint64_t totalCycles = 0;
         uint64_t spu2Cycle = 0;
+        uint64_t nextDescribeCycle = 0;
         uint64_t hostSpu2Epoch = 0; // cycles of the runs before the last IOP reset (host SPU2 clock)
         std::vector<int16_t> spu2Output;
         uint64_t totalInstructions = 0;

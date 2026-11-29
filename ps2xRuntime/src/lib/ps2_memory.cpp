@@ -3,6 +3,8 @@
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -483,6 +485,21 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
             timer.count = static_cast<uint32_t>((oldCount + ticks) & 0xFFFFu);
         }
 
+        if (compareReached && (timer.mode & kEeTimerModeCmpe) != 0u && (timer.mode & kEeTimerModeEquf) != 0u)
+        {
+            static const bool timerLog = []
+            {
+                const char *v = std::getenv("PS2X_EE_TIMER_LOG");
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
+            }();
+            static int blockedReports = 0;
+            if (timerLog && blockedReports < 200)
+            {
+                ++blockedReports;
+                std::fprintf(stderr, "[ee-timer] T%zu compare reached but EQUF still set: no interrupt (mode=0x%X)\n",
+                             index, timer.mode);
+            }
+        }
         if (compareReached && (timer.mode & kEeTimerModeCmpe) != 0u && (timer.mode & kEeTimerModeEquf) == 0u)
         {
             timer.mode |= kEeTimerModeEquf;
@@ -1169,6 +1186,16 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
     {
         EeTimer &timer = m_eeTimers[timerIndex];
+        static const bool timerLog = []
+        {
+            const char *v = std::getenv("PS2X_EE_TIMER_LOG");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        if (timerLog)
+        {
+            std::fprintf(stderr, "[ee-timer] write T%zu +0x%02X = 0x%X (count=0x%X mode=0x%X compare=0x%X)\n",
+                         timerIndex, timerOffset, value, timer.count, timer.mode, timer.compare);
+        }
         switch (timerOffset)
         {
         case kEeTimerCountOffset:

@@ -4,6 +4,12 @@
 #include <cstdlib>
 #include <cstring>
 
+// Called after every scePadRead with the bytes the game receives (port, data, whether the backend
+// and its input hook supplied them). Set by an app to check that injected input really reaches the
+// game (Kessen II's --replay check). Declared by the app itself, not in a header: the runtime headers
+// are compiled into all generated code.
+void (*g_ps2xPadDelivered)(int port, const uint8_t *data, bool usedBackend) = nullptr;
+
 namespace ps2_stubs
 {
     namespace
@@ -383,7 +389,24 @@ namespace ps2_stubs
                 }
             }
 
+            if (padLogEnabled())
+            {
+                static int sourceReports = 0;
+                static bool lastBackend = false, lastOverride = false;
+                if (sourceReports < 20 && (sourceReports == 0 || lastBackend != usedBackend || lastOverride != useOverride))
+                {
+                    ++sourceReports;
+                    lastBackend = usedBackend;
+                    lastOverride = useOverride;
+                    std::printf("[pad] source port=%d backend=%d override=%d runtime=%p\n", port, usedBackend ? 1 : 0,
+                                useOverride ? 1 : 0, static_cast<void *>(runtime));
+                }
+            }
             fillPadStatus(outData, state, portState);
+            if (g_ps2xPadDelivered != nullptr)
+            {
+                g_ps2xPadDelivered(port, outData, usedBackend);
+            }
 
             {
                 std::lock_guard<std::mutex> lock(g_padStateMutex);

@@ -4,6 +4,47 @@
 #include "../core/iop_memory.h"
 #include "../services/iop_rpc.h"
 
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+
+namespace
+{
+    // Diagnostics (Kessen II, 2026-11-29): interrupts handed to a guest handler, and interrupts
+    // dropped because the line was disabled or had no handler when they came. Counted per line and
+    // read from another host thread by ps2xIopIrqCounters(); counting never changes behaviour.
+    constexpr int kCountedIrqs = 64;
+    std::atomic<uint64_t> g_irqDelivered[kCountedIrqs];
+    std::atomic<uint64_t> g_irqDroppedDisabled[kCountedIrqs];
+    std::atomic<uint64_t> g_irqDroppedNoHandler[kCountedIrqs];
+
+    void countIrq(std::atomic<uint64_t> *table, int irq) noexcept
+    {
+        if (irq >= 0 && irq < kCountedIrqs)
+            table[irq].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+// "irq=delivered/disabled/nohandler" for every line that saw anything.
+std::string ps2xIopIrqCounters()
+{
+    std::string out;
+    for (int irq = 0; irq < kCountedIrqs; ++irq)
+    {
+        const uint64_t d = g_irqDelivered[irq].load(std::memory_order_relaxed);
+        const uint64_t x = g_irqDroppedDisabled[irq].load(std::memory_order_relaxed);
+        const uint64_t n = g_irqDroppedNoHandler[irq].load(std::memory_order_relaxed);
+        if (d == 0 && x == 0 && n == 0)
+            continue;
+        char text[96];
+        std::snprintf(text, sizeof(text), " %d=%llu/%llu/%llu", irq, static_cast<unsigned long long>(d),
+                      static_cast<unsigned long long>(x), static_cast<unsigned long long>(n));
+        out += text;
+    }
+    return out;
+}
+
 namespace ps2x::iop::detail
 {
     IopIntrman::IopIntrman(IopMemory &memory) noexcept
@@ -96,10 +137,17 @@ namespace ps2x::iop::detail
     {
         const auto enabled = m_enabled.find(irq);
         if (enabled == m_enabled.end() || !enabled->second)
+        {
+            countIrq(g_irqDroppedDisabled, irq);
             return false;
+        }
         const auto handler = m_handlers.find(irq);
         if (handler == m_handlers.end() || handler->second.function == 0u)
+        {
+            countIrq(g_irqDroppedNoHandler, irq);
             return false;
+        }
+        countIrq(g_irqDelivered, irq);
 
         (void)executor.executeGuestFunctionWithBudget(handler->second.function,
                                                       handler->second.argument,
