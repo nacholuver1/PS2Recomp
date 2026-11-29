@@ -3,6 +3,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2167,8 +2168,41 @@ void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
     queueCompletedDmacCause(cause);
 }
 
+// Speed diagnostics (Kessen II, 2026-11-29; PS2X_PERF_LOG=1): host nanoseconds the EE thread spent
+// carrying out DMA sends (VIF1 unpacking, the VU1 programs it starts, GIF packets to the GS). Read
+// from another host thread by ps2xDmaPerfNs(); declared where it is used, not in a header.
+static std::atomic<uint64_t> g_dmaPerfNs{0};
+uint64_t ps2xDmaPerfNs() noexcept
+{
+    return g_dmaPerfNs.load(std::memory_order_relaxed);
+}
+
+namespace
+{
+    struct DmaPerfScope
+    {
+        static inline const bool enabled = std::getenv("PS2X_PERF_LOG") != nullptr;
+        static inline thread_local uint32_t depth = 0u;
+        std::chrono::steady_clock::time_point start;
+        DmaPerfScope()
+        {
+            if (enabled && depth++ == 0u)
+                start = std::chrono::steady_clock::now();
+        }
+        ~DmaPerfScope()
+        {
+            if (enabled && --depth == 0u)
+                g_dmaPerfNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                                std::chrono::steady_clock::now() - start)
+                                                                .count()),
+                                      std::memory_order_relaxed);
+        }
+    };
+}
+
 void PS2Memory::processPendingTransfers()
 {
+    const DmaPerfScope perfScope;
     const bool hadGif = !m_pendingGifTransfers.empty();
     uint32_t observedGifQwc = 0u;
     for (const auto &transfer : m_pendingGifTransfers)
