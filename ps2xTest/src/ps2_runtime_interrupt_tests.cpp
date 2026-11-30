@@ -13,6 +13,11 @@
 #include <utility>
 #include <vector>
 
+// EeScheduler.cpp (Kessen II, 2026-11-29): the VBlank host-time base rule; declared where it is used.
+std::chrono::steady_clock::time_point ps2xVBlankHostBase(std::chrono::steady_clock::time_point missed,
+                                                         std::chrono::steady_clock::time_point now,
+                                                         uint32_t backlogPeriods, bool *dropped) noexcept;
+
 using namespace ps2_syscalls;
 
 namespace
@@ -594,6 +599,39 @@ void register_ps2_runtime_interrupt_tests()
             t.Equals(g_resumedResult, 0, "the first VBlank field should return even-field parity");
             t.Equals(g_vsyncCsr & 0x2000ull, 0x2000ull,
                      "the first VBlank should publish GS CSR.FIELD before resuming guest code");
+        });
+
+        tc.Run("VBlank backlog: lateness up to K periods stays on the grid, past K whole periods are skipped", [](TestCase &t)
+        {
+            using namespace std::chrono;
+            const auto period = microseconds(16667);
+            const steady_clock::time_point missed{seconds(100)};
+            bool dropped = true;
+
+            // Old rule (K = 0): on the grid up to one period, re-anchored to now past it.
+            t.IsTrue(ps2xVBlankHostBase(missed, missed + milliseconds(10), 0u, &dropped) == missed && !dropped,
+                     "K=0: 10 ms late stays on the grid");
+            const auto now25 = missed + milliseconds(25);
+            t.IsTrue(ps2xVBlankHostBase(missed, now25, 0u, &dropped) == now25 && dropped,
+                     "K=0: 25 ms late is re-anchored to now (old behaviour)");
+
+            // K = 3: the observed 17-31 ms battle lateness and anything up to 3 periods is paid back.
+            t.IsTrue(ps2xVBlankHostBase(missed, now25, 3u, &dropped) == missed && !dropped,
+                     "K=3: 25 ms late stays on the grid");
+            t.IsTrue(ps2xVBlankHostBase(missed, missed + period * 3, 3u, &dropped) == missed && !dropped,
+                     "K=3: exactly 3 periods late stays on the grid");
+
+            // Past K: whole periods skipped, phase kept, result within one period before now.
+            const auto now70 = missed + milliseconds(70);
+            const auto base = ps2xVBlankHostBase(missed, now70, 3u, &dropped);
+            t.IsTrue(dropped, "K=3: 70 ms late drops time");
+            t.IsTrue(base == missed + period * 4, "K=3: 70 ms late skips 4 whole periods (phase kept)");
+            t.IsTrue(base <= now70 && now70 - base < period, "the new base is within one period before now");
+            const auto nowLong = missed + seconds(2);
+            const auto baseLong = ps2xVBlankHostBase(missed, nowLong, 3u, &dropped);
+            t.IsTrue(dropped && baseLong <= nowLong && nowLong - baseLong < period &&
+                         (baseLong - missed) % period == steady_clock::duration::zero(),
+                     "a 2 s stall leaves at most one VBlank due at once, on the original grid");
         });
 
         tc.Run("VBlank IRQ invocation completes before the resumed base context", [](TestCase &t)

@@ -29,14 +29,15 @@ namespace
     }
 }
 
-// Speed diagnostics (Kessen II, 2026-11-29; PS2X_PERF_LOG=1): VBlanks re-anchored to "now" because they
-// fired more than a period late, the largest lateness seen, and host time the EE thread spent idle in the
+// Speed diagnostics (Kessen II, 2026-11-29; PS2X_PERF_LOG=1): VBlanks whose lateness was dropped (re-anchored
+// to "now" under the old rule, PS2X_VBLANK_BACKLOG=0; whole periods skipped past the backlog under the new one;
+// printed as "reanchored=" for comparison with older logs), the largest lateness seen, and host time the EE thread spent idle in the
 // scheduler's waits. Read from another host thread by ps2xEeSchedPerfCounters(); declared where it is used,
 // not in a header (runtime headers are compiled into the game code).
 static std::atomic<uint64_t> g_vblankReanchors{0};
 static std::atomic<uint64_t> g_vblankMaxLateNs{0};
 static std::atomic<uint64_t> g_eeIdleNs{0};
-// out[0] re-anchored VBlanks (total), out[1] largest lateness in ns since the last call (reset by the call),
+// out[0] VBlanks with dropped time (total), out[1] largest lateness in ns since the last call (reset by the call),
 // out[2] idle ns (total).
 void ps2xEeSchedPerfCounters(uint64_t out[3]) noexcept
 {
@@ -45,8 +46,57 @@ void ps2xEeSchedPerfCounters(uint64_t out[3]) noexcept
     out[2] = g_eeIdleNs.load(std::memory_order_relaxed);
 }
 
+// The host-time base the next VBlank is chained from, given the VBlank that just fired (its host deadline
+// `missed`, fired at `now`). Kessen II, 2026-11-29 (team meetings 18 and 18b): a DMA send has no checkpoint
+// inside, and big battle frames have sends of 17-31 ms, so the VBlank due inside one fires late. The old rule
+// (backlogPeriods == 0) re-anchored any VBlank more than a period late to `now`, dropping the whole lateness
+// of guest time, and the EE, IOP and SPU2 time that follow it (dips to 46-53 VBlank/s, audio underruns).
+// With a backlog of K periods the chain stays on the original grid while the VBlank is at most K periods
+// late, so the next VBlank(s) fire at once and the time is paid back (as PCSX2's limiter does under a
+// period). Past K, whole periods are skipped and the grid's phase is kept (as PCSX2 does past a period), so a
+// long stall cannot be followed by a burst of more than K catch-up VBlanks. Sets `*dropped` when time was
+// dropped. Declared where it is used (tests), not in a header.
+std::chrono::steady_clock::time_point ps2xVBlankHostBase(std::chrono::steady_clock::time_point missed,
+                                                         std::chrono::steady_clock::time_point now,
+                                                         uint32_t backlogPeriods, bool *dropped) noexcept
+{
+    constexpr auto period = std::chrono::microseconds(16667);
+    const auto late = now - missed;
+    if (dropped != nullptr)
+        *dropped = false;
+    if (backlogPeriods == 0u)
+    {
+        if (late <= period)
+            return missed;
+        if (dropped != nullptr)
+            *dropped = true;
+        return now;
+    }
+    if (late <= period * static_cast<int64_t>(backlogPeriods))
+        return missed;
+    if (dropped != nullptr)
+        *dropped = true;
+    // Whole periods only: the result is within one period before `now`.
+    return missed + period * (late / period);
+}
+
 namespace
 {
+    // PS2X_VBLANK_BACKLOG=<periods>: how late a VBlank may fire before guest time is dropped (see
+    // ps2xVBlankHostBase). 0 = the old rule (re-anchor after one period). Default 3.
+    uint32_t vblankBacklogPeriods()
+    {
+        static const uint32_t periods = []
+        {
+            const char *value = std::getenv("PS2X_VBLANK_BACKLOG");
+            if (value == nullptr || *value == 0)
+                return 3u;
+            const long parsed = std::strtol(value, nullptr, 10);
+            return parsed <= 0 ? 0u : static_cast<uint32_t>(std::min<long>(parsed, 60));
+        }();
+        return periods;
+    }
+
     bool eeSchedPerfEnabled()
     {
         static const bool enabled = std::getenv("PS2X_PERF_LOG") != nullptr;
@@ -2005,10 +2055,11 @@ void EeScheduler::processDueDeadlines()
                 // the game faster than real time until the debt is repaid.
                 const auto now = std::chrono::steady_clock::now();
                 const auto late = now - scheduled.hostDeadline;
-                const auto hostBase = (late > kVBlankPeriod) ? now : scheduled.hostDeadline;
+                bool dropped = false;
+                const auto hostBase = ps2xVBlankHostBase(scheduled.hostDeadline, now, vblankBacklogPeriods(), &dropped);
                 if (eeSchedPerfEnabled())
                 {
-                    if (late > kVBlankPeriod)
+                    if (dropped)
                         g_vblankReanchors.fetch_add(1u, std::memory_order_relaxed);
                     const uint64_t lateNs = late.count() > 0
                                                 ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(late).count())
