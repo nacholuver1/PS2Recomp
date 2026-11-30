@@ -74,7 +74,17 @@ void VU1Interpreter::resetScheduler()
     m_viWritePipeline = {};
     m_accWritePipeline = {};
     m_nextCommitCycle = UINT64_MAX;
-    m_xgkick = {};
+    // Not `m_xgkick = {}`: that zeroes the 64 KB packet buffer, and this runs twice per VU0 microprogram call
+    // (Kessen II 2026-11-30 profile: 7.7% of the game thread in battle). The buffer is only read up to copiedBytes,
+    // which every packet fills from 0 before it is read or submitted, so resetting the scalar fields is enough.
+    m_xgkick.sourceAddress = 0;
+    m_xgkick.totalBytes = 0;
+    m_xgkick.copiedBytes = 0;
+    m_xgkick.currentTagEnd = 0;
+    m_xgkick.cycleCredit = 0;
+    m_xgkick.issueCycle = 0;
+    m_xgkick.active = false;
+    m_xgkick.currentTagEop = false;
     m_vfReady = {};
     m_viReady = {};
     m_accReady = {};
