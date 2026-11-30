@@ -80,6 +80,14 @@ bool GifArbiter::isImagePacket(const uint8_t *data, uint32_t sizeBytes)
     return flg == 2u || flg == 3u;
 }
 
+// Spare packet buffers, reused across drains (Kessen II 2026-11-30 battle profile: allocating, zero-filling and
+// freeing one vector per packet, with large ones going back to the OS, was several percent of the game thread).
+// The arbiter is used from the game thread only.
+namespace
+{
+    std::vector<std::vector<uint8_t>> s_spareBuffers;
+}
+
 void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl)
 {
     if (!data || sizeBytes < 16 || !m_processFn)
@@ -89,8 +97,12 @@ void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeByte
     pkt.pathId = pathId;
     pkt.path2DirectHl = (pathId == GifPathId::Path2) && path2DirectHl;
     pkt.path3Image = (pathId == GifPathId::Path3) && isImagePacket(data, sizeBytes);
-    pkt.data.resize(sizeBytes);
-    std::memcpy(pkt.data.data(), data, sizeBytes);
+    if (!s_spareBuffers.empty())
+    {
+        pkt.data = std::move(s_spareBuffers.back());
+        s_spareBuffers.pop_back();
+    }
+    pkt.data.assign(data, data + sizeBytes);
     m_queue.push_back(std::move(pkt));
 }
 
@@ -123,6 +135,15 @@ void GifArbiter::drain()
                 g_hostGs.gifPacket(g_hostGs.user, static_cast<int>(pkt.pathId), pkt.data.data(), size);
             if (!(g_hostGs.gifPacket && g_hostGs.exclusive) || ps2GifPacketWritesGsEvent(pkt.data.data(), size))
                 m_processFn(pkt.data.data(), size);
+        }
+    }
+    for (auto &pkt : m_queue)
+    {
+        // Keep a bounded number of buffers; very large ones (texture uploads) are not kept.
+        if (s_spareBuffers.size() < 64u && pkt.data.capacity() <= (1u << 20))
+        {
+            pkt.data.clear();
+            s_spareBuffers.push_back(std::move(pkt.data));
         }
     }
     m_queue.clear();

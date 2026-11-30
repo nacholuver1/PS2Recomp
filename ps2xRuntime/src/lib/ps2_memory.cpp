@@ -23,6 +23,33 @@ void ps2xSetExternalVu0Memory(uint8_t *code, uint8_t *data) noexcept
     s_externalVu0Code = code;
     s_externalVu0Data = data;
 }
+// Spare DMA chain buffers, reused (Kessen II 2026-11-30 battle profile: each chain send grew a fresh vector by
+// repeated inserts, reallocating and copying, then freed it). Game thread only.
+namespace
+{
+    std::vector<std::vector<uint8_t>> s_spareChainBuffers;
+
+    std::vector<uint8_t> takeChainBuffer()
+    {
+        if (s_spareChainBuffers.empty())
+            return {};
+        std::vector<uint8_t> buf = std::move(s_spareChainBuffers.back());
+        s_spareChainBuffers.pop_back();
+        buf.clear();
+        return buf;
+    }
+
+    template <typename Transfers>
+    void recycleChainBuffers(Transfers &transfers)
+    {
+        for (auto &t : transfers)
+        {
+            if (t.chainData.capacity() != 0u && s_spareChainBuffers.size() < 16u && t.chainData.capacity() <= (8u << 20))
+                s_spareChainBuffers.push_back(std::move(t.chainData));
+        }
+    }
+}
+
 static void freeVu0Buffer(uint8_t *p) noexcept
 {
     if (p != nullptr && p != s_externalVu0Code && p != s_externalVu0Data)
@@ -1544,7 +1571,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     // Only a guard against tag loops: a long frame needs far more than a few
                     // thousand tags (a battle scene's display list runs to tens of thousands).
                     const int kMaxChainTags = 1 << 20;
-                    std::vector<uint8_t> chainBuf;
+                    std::vector<uint8_t> chainBuf = takeChainBuffer();
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
@@ -2342,6 +2369,7 @@ void PS2Memory::processPendingTransfers()
             }
         }
     }
+    recycleChainBuffers(m_pendingGifTransfers);
     m_pendingGifTransfers.clear();
 
     const bool hadVif0 = !m_pendingVif0Transfers.empty();
@@ -2400,6 +2428,7 @@ void PS2Memory::processPendingTransfers()
             }
         }
     }
+    recycleChainBuffers(m_pendingVif0Transfers);
     m_pendingVif0Transfers.clear();
 
     const bool hadVif1 = !m_pendingVif1Transfers.empty();
@@ -2458,6 +2487,7 @@ void PS2Memory::processPendingTransfers()
             }
         }
     }
+    recycleChainBuffers(m_pendingVif1Transfers);
     m_pendingVif1Transfers.clear();
 
     if (m_gifArbiter)
