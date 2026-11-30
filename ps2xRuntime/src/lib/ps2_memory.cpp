@@ -562,6 +562,25 @@ bool PS2Memory::isScratchpad(uint32_t address) const
     return ps2IsScratchpadAddress(address);
 }
 
+// VU1-thread feasibility counters (Kessen II, 2026-11-29, team meeting 20; PS2X_PERF_LOG=1): EE accesses that a
+// VIF1/VU1 worker thread would have to wait for. [0] VU1 code/data memory, [1] VIF1 registers, [2] DMA channel 1
+// (VIF1) registers, [3] D_STAT, [4] GS privileged registers. Read by ps2xEeSyncAccessCounters(); declared where used.
+static std::atomic<uint64_t> g_eeSyncAccess[5] = {};
+void ps2xEeSyncAccessCounters(uint64_t out[5]) noexcept
+{
+    for (int i = 0; i < 5; ++i)
+        out[i] = g_eeSyncAccess[i].load(std::memory_order_relaxed);
+}
+namespace
+{
+    const bool g_eeSyncCount = std::getenv("PS2X_PERF_LOG") != nullptr;
+    inline void countEeSync(int which) noexcept
+    {
+        if (g_eeSyncCount)
+            g_eeSyncAccess[which].fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+
 uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offset, uint32_t &limit)
 {
     return const_cast<uint8_t *>(static_cast<const PS2Memory *>(this)->mapVuMemory(physAddr, size, offset, limit));
@@ -595,9 +614,13 @@ const uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t
     }
     if (const uint8_t *ptr = mapRange(PS2_VU1_CODE_BASE, PS2_VU1_CODE_SIZE, m_vu1Code))
     {
+        countEeSync(0);
         return ptr;
     }
-    return mapRange(PS2_VU1_DATA_BASE, PS2_VU1_DATA_SIZE, m_vu1Data);
+    const uint8_t *ptr = mapRange(PS2_VU1_DATA_BASE, PS2_VU1_DATA_SIZE, m_vu1Data);
+    if (ptr)
+        countEeSync(0);
+    return ptr;
 }
 
 uint32_t PS2Memory::translateAddress(uint32_t virtualAddress)
@@ -779,6 +802,7 @@ uint32_t PS2Memory::read32(uint32_t address)
 
     if (isGsPrivReg(address))
     {
+        countEeSync(4);
         uint32_t off = address & 7;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
@@ -827,6 +851,7 @@ uint64_t PS2Memory::read64(uint32_t address)
 
     if (isGsPrivReg(address))
     {
+        countEeSync(4);
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
         {
@@ -1004,6 +1029,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
 
     if (isGsPrivReg(address))
     {
+        countEeSync(4);
         uint32_t off = address & 7;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
@@ -2844,6 +2870,12 @@ int PS2Memory::pollDmaRegisters()
 
 uint32_t PS2Memory::readIORegister(uint32_t address)
 {
+    if (address >= 0x10003C00u && address < 0x10003E00u)
+        countEeSync(1);
+    else if (address >= 0x10009000u && address < 0x10009100u)
+        countEeSync(2);
+    else if (address == 0x1000E010u)
+        countEeSync(3);
     size_t timerIndex = 0u;
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
