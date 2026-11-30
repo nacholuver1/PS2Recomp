@@ -50,6 +50,10 @@ namespace
     }
 }
 
+// Bumped whenever m_ioRegisters is cleared: advanceEeTimers caches pointers to two of its entries (an unordered_map
+// keeps element addresses until it is cleared), see there.
+static uint64_t s_ioRegistersGeneration = 0;
+
 static void freeVu0Buffer(uint8_t *p) noexcept
 {
     if (p != nullptr && p != s_externalVu0Code && p != s_externalVu0Data)
@@ -295,6 +299,7 @@ PS2Memory::PS2Memory()
 
 PS2Memory::~PS2Memory()
 {
+    ++s_ioRegistersGeneration; // advanceEeTimers' cached register pointers must not outlive this map
     if (m_rdram)
     {
         delete[] m_rdram;
@@ -409,6 +414,7 @@ bool PS2Memory::initialize(size_t ramSize)
 
         // Initialize I/O registers
         m_ioRegisters.clear();
+        ++s_ioRegistersGeneration;
 
         // Initialize GS registers
         memset(&gs_regs, 0, sizeof(gs_regs));
@@ -466,20 +472,42 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
     {
         return 0u;
     }
+    // This runs at every checkpoint. Two hash lookups per call (fromIPU CHCR in serviceIpuDma, GIF_STAT here) were
+    // ~4% of the game thread in Kessen II's battles (2026-11-30 profile), with the IPU idle. The entries' addresses
+    // are cached (stable until m_ioRegisters is cleared, which bumps s_ioRegistersGeneration); same behaviour.
+    constexpr uint32_t kFromIpuChcr = 0x1000B000u;
+    constexpr uint32_t kGifStat = 0x10003020u;
+    constexpr uint32_t kGifFqcMask = 0x1F000000u;
+    static const PS2Memory *s_cacheOwner = nullptr;
+    static uint64_t s_cacheGeneration = ~0ull;
+    static uint32_t *s_fromIpuChcr = nullptr;
+    static uint32_t *s_gifStat = nullptr;
     try
     {
+        if (s_cacheOwner != this || s_cacheGeneration != s_ioRegistersGeneration)
+        {
+            s_fromIpuChcr = nullptr;
+            s_gifStat = nullptr;
+            s_fromIpuChcr = &m_ioRegisters[kFromIpuChcr]; // serviceIpuDma creates this entry the same way
+            s_cacheOwner = this;
+            s_cacheGeneration = s_ioRegistersGeneration;
+        }
         m_ipu.advance(eeCycles);
-        serviceIpuDma();
+        if ((*s_fromIpuChcr & 0x100u) != 0u) // serviceIpuDma returns at once otherwise
+            serviceIpuDma();
     }
     catch (...)
     {
     }
 
-    constexpr uint32_t kGifStat = 0x10003020u;
-    constexpr uint32_t kGifFqcMask = 0x1F000000u;
-    auto gifStatIt = m_ioRegisters.find(kGifStat);
-    if (gifStatIt != m_ioRegisters.end())
-        gifStatIt->second &= ~kGifFqcMask;
+    if (s_gifStat == nullptr)
+    {
+        auto gifStatIt = m_ioRegisters.find(kGifStat);
+        if (gifStatIt != m_ioRegisters.end())
+            s_gifStat = &gifStatIt->second;
+    }
+    if (s_gifStat != nullptr)
+        *s_gifStat &= ~kGifFqcMask;
 
     uint32_t interruptMask = 0u;
     for (size_t index = 0; index < m_eeTimers.size(); ++index)
