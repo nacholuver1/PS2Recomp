@@ -572,6 +572,63 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             const bool zeroExtend = (imm & 0x4000u) != 0u;
 
+            // Fast path (Kessen II 2026-11-30: UNPACK was 16% of the game thread in battle): no mask, mode 0, CL == WL
+            // and a 32/16/8-bit format. Same result as the general loop below: vector i goes to (addr + i) & 0x3FF,
+            // its components replace the first lanes (a single component is broadcast) and the other lanes keep
+            // their value.
+            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes && !maskEnable &&
+                (vif1_regs.mode & 3u) == 0u && cl == wl && vl != 3u)
+            {
+                const uint8_t *src = data + pos;
+                const uint32_t comps = static_cast<uint32_t>(components);
+                for (uint32_t i = 0; i < writeVectorCount; ++i, src += bytesPerVector)
+                {
+                    uint8_t *dst = m_vu1Data + ((vuAddr + i) & 0x3FFu) * 16u;
+                    if (vl == 0u && comps == 4u)
+                    {
+                        std::memcpy(dst, src, 16u);
+                        continue;
+                    }
+                    uint32_t lanes[4];
+                    std::memcpy(lanes, dst, sizeof(lanes));
+                    uint32_t value[4] = {0u, 0u, 0u, 0u};
+                    for (uint32_t c = 0; c < comps; ++c)
+                    {
+                        if (vl == 0u)
+                        {
+                            std::memcpy(&value[c], src + c * 4u, 4u);
+                        }
+                        else if (vl == 1u)
+                        {
+                            uint16_t raw = 0;
+                            std::memcpy(&raw, src + c * 2u, 2u);
+                            value[c] = zeroExtend ? static_cast<uint32_t>(raw)
+                                                  : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(raw)));
+                        }
+                        else
+                        {
+                            const uint8_t raw = src[c];
+                            value[c] = zeroExtend ? static_cast<uint32_t>(raw)
+                                                  : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(raw)));
+                        }
+                    }
+                    if (comps == 1u)
+                    {
+                        lanes[0] = lanes[1] = lanes[2] = lanes[3] = value[0];
+                    }
+                    else
+                    {
+                        for (uint32_t c = 0; c < comps; ++c)
+                            lanes[c] = value[c];
+                    }
+                    std::memcpy(dst, lanes, sizeof(lanes));
+                }
+                pos += totalBytes;
+                if (pos > sizeBytes)
+                    break;
+                continue;
+            }
+
             if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
             {
                 const uint8_t *srcBase = data + pos;
