@@ -54,6 +54,22 @@ namespace
 // keeps element addresses until it is cleared), see there.
 static uint64_t s_ioRegistersGeneration = 0;
 
+// VU1 worker-thread sync hook (Kessen II 2026-11-30 prototype, app PS2X_VU1_THREAD): when a host VU1 engine runs
+// programs on another thread, the game thread must wait for it before touching what a running program could see or
+// change. The app sets the hook; null (the default) = no-op. Kinds: 1 VIF1 MPG, 2 VIF1 FLUSH*, 3 PATH2 (DIRECT), 4 EE
+// read of VIF1 registers, 5 EE write of VIF1 registers, 6 EE access to VU1 memory, 7 PATH3 (GIF channel), 8 UNPACK.
+// Declared where used (no runtime-header change).
+static void (*s_vu1SyncHook)(int kind) = nullptr;
+void ps2xSetVu1SyncHook(void (*hook)(int kind)) noexcept
+{
+    s_vu1SyncHook = hook;
+}
+void ps2xVu1Sync(int kind) noexcept
+{
+    if (s_vu1SyncHook != nullptr)
+        s_vu1SyncHook(kind);
+}
+
 static void freeVu0Buffer(uint8_t *p) noexcept
 {
     if (p != nullptr && p != s_externalVu0Code && p != s_externalVu0Data)
@@ -687,11 +703,15 @@ const uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t
     if (const uint8_t *ptr = mapRange(PS2_VU1_CODE_BASE, PS2_VU1_CODE_SIZE, m_vu1Code))
     {
         countEeSync(0);
+        ps2xVu1Sync(6);
         return ptr;
     }
     const uint8_t *ptr = mapRange(PS2_VU1_DATA_BASE, PS2_VU1_DATA_SIZE, m_vu1Data);
     if (ptr)
+    {
         countEeSync(0);
+        ps2xVu1Sync(6);
+    }
     return ptr;
 }
 
@@ -1280,6 +1300,8 @@ void PS2Memory::write128(uint32_t address, __m128i value)
 
 bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 {
+    if (address >= 0x10003C00u && address < 0x10003E00u)
+        ps2xVu1Sync(5);
     size_t timerIndex = 0u;
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
@@ -2335,6 +2357,8 @@ void PS2Memory::processPendingTransfers()
         gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);
     }
 
+    if (!m_pendingGifTransfers.empty())
+        ps2xVu1Sync(7);
     for (size_t idx = 0; idx < m_pendingGifTransfers.size(); ++idx)
     {
         auto &p = m_pendingGifTransfers[idx];
@@ -2628,6 +2652,7 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
 
 void PS2Memory::processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount)
 {
+    ps2xVu1Sync(7);
     if (!m_rdram || qwCount == 0)
         return;
     const uint64_t bytes64 = static_cast<uint64_t>(qwCount) * 16ull;
@@ -2946,7 +2971,10 @@ int PS2Memory::pollDmaRegisters()
 uint32_t PS2Memory::readIORegister(uint32_t address)
 {
     if (address >= 0x10003C00u && address < 0x10003E00u)
+    {
         countEeSync(1);
+        ps2xVu1Sync(4);
+    }
     else if (address >= 0x10009000u && address < 0x10009100u)
         countEeSync(2);
     else if (address == 0x1000E010u)

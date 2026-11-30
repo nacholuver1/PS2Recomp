@@ -1,3 +1,4 @@
+#include <mutex>
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/ps2_host_gs.h"
 #include <algorithm>
@@ -86,12 +87,16 @@ bool GifArbiter::isImagePacket(const uint8_t *data, uint32_t sizeBytes)
 namespace
 {
     std::vector<std::vector<uint8_t>> s_spareBuffers;
+    // With the VU1 worker thread (PS2X_VU1_THREAD) XGKICK packets are submitted and drained from that thread too.
+    // Packet order across threads is kept by the VU1 sync points; this only makes the queue itself safe.
+    std::recursive_mutex s_arbiterMutex;
 }
 
 void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl)
 {
     if (!data || sizeBytes < 16 || !m_processFn)
         return;
+    std::lock_guard<std::recursive_mutex> lock(s_arbiterMutex);
 
     GifArbiterPacket pkt;
     pkt.pathId = pathId;
@@ -110,6 +115,7 @@ void GifArbiter::drain()
 {
     if (!m_processFn)
         return;
+    std::lock_guard<std::recursive_mutex> lock(s_arbiterMutex);
 
     std::stable_sort(m_queue.begin(), m_queue.end(),
                      [](const GifArbiterPacket &a, const GifArbiterPacket &b)
