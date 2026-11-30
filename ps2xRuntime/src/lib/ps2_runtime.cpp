@@ -1638,9 +1638,20 @@ void PS2Runtime::SignalException(R5900Context *ctx, PS2Exception exception)
                        exception == EXCEPTION_TLB_REFILL);
 }
 
+// A host VU0 engine (Kessen II 2026-11-30: PCSX2's microVU0 via kzvu) can take VCALLMS/VCALLMSR: the handler returns
+// true when it ran the program, false to fall back to the interpreter below. Declared where it is used.
+using Ps2xVu0Handler = bool (*)(PS2Runtime &runtime, R5900Context *ctx, uint32_t startPcBytes);
+static Ps2xVu0Handler s_vu0Handler = nullptr;
+void ps2xSetVu0MicroprogramHandler(Ps2xVu0Handler handler) noexcept
+{
+    s_vu0Handler = handler;
+}
+
 void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address)
 {
     (void)rdram;
+    if (s_vu0Handler != nullptr && s_vu0Handler(*this, ctx, address & ~0x7u))
+        return;
 
     uint8_t *const vu0Code = m_memory.getVU0Code();
     uint8_t *const vu0Data = m_memory.getVU0Data();

@@ -13,6 +13,22 @@
 #include <string>
 #include <vector>
 
+// External VU0 micro/data memory (Kessen II 2026-11-30): a host VU0 engine whose JIT encodes memory addresses (PCSX2's
+// microVU0 via kzvu) lends its two 4 KB buffers before initialize(); they are used instead of allocated ones and never
+// freed. Declared where it is used (no runtime-header change: the header is compiled into all game code).
+static uint8_t *s_externalVu0Code = nullptr;
+static uint8_t *s_externalVu0Data = nullptr;
+void ps2xSetExternalVu0Memory(uint8_t *code, uint8_t *data) noexcept
+{
+    s_externalVu0Code = code;
+    s_externalVu0Data = data;
+}
+static void freeVu0Buffer(uint8_t *p) noexcept
+{
+    if (p != nullptr && p != s_externalVu0Code && p != s_externalVu0Data)
+        delete[] p;
+}
+
 namespace
 {
     inline void inRange(uint32_t offset, size_t bytes, size_t regionSize, const char *op, uint32_t address)
@@ -285,12 +301,12 @@ PS2Memory::~PS2Memory()
     }
     if (m_vu0Code)
     {
-        delete[] m_vu0Code;
+        freeVu0Buffer(m_vu0Code);
         m_vu0Code = nullptr;
     }
     if (m_vu0Data)
     {
-        delete[] m_vu0Data;
+        freeVu0Buffer(m_vu0Data);
         m_vu0Data = nullptr;
     }
 
@@ -309,8 +325,8 @@ bool PS2Memory::initialize(size_t ramSize)
         delete[] m_scratchpad;
         delete[] iop_ram;
         delete[] m_gsVRAM;
-        delete[] m_vu0Code;
-        delete[] m_vu0Data;
+        freeVu0Buffer(m_vu0Code);
+        freeVu0Buffer(m_vu0Data);
         if (!m_vu1MemoryExternal)
         {
             delete[] m_vu1Code;
@@ -381,8 +397,9 @@ bool PS2Memory::initialize(size_t ramSize)
         m_gsVRAM = new uint8_t[PS2_GS_VRAM_SIZE];
         std::memset(m_gsVRAM, 0, PS2_GS_VRAM_SIZE);
 
-        m_vu0Code = new uint8_t[PS2_VU0_CODE_SIZE];
-        m_vu0Data = new uint8_t[PS2_VU0_DATA_SIZE];
+        const bool vu0External = s_externalVu0Code != nullptr && s_externalVu0Data != nullptr;
+        m_vu0Code = vu0External ? s_externalVu0Code : new uint8_t[PS2_VU0_CODE_SIZE];
+        m_vu0Data = vu0External ? s_externalVu0Data : new uint8_t[PS2_VU0_DATA_SIZE];
         std::memset(m_vu0Code, 0, PS2_VU0_CODE_SIZE);
         std::memset(m_vu0Data, 0, PS2_VU0_DATA_SIZE);
 
