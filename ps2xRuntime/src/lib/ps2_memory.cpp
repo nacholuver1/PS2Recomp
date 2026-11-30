@@ -70,6 +70,16 @@ void ps2xVu1Sync(int kind) noexcept
         s_vu1SyncHook(kind);
 }
 
+// VIF1 stream hook (Kessen II 2026-11-30, app PS2X_VU1_THREAD): a host that runs VIF1 + VU1 on its own thread takes
+// every VIF1 send (DMA channel 1 data and VIF1 FIFO writes) as one byte block and processes it there, in order, with
+// processVIF1Data. Returns true when it took the block. Null (the default) = processed here as before.
+// Declared where used (no runtime-header change).
+static bool (*s_vif1StreamHook)(PS2Memory &memory, std::vector<uint8_t> &&bytes) = nullptr;
+void ps2xSetVif1StreamHook(bool (*hook)(PS2Memory &memory, std::vector<uint8_t> &&bytes)) noexcept
+{
+    s_vif1StreamHook = hook;
+}
+
 static void freeVu0Buffer(uint8_t *p) noexcept
 {
     if (p != nullptr && p != s_externalVu0Code && p != s_externalVu0Data)
@@ -1250,6 +1260,9 @@ void PS2Memory::write128(uint32_t address, __m128i value)
     {
         alignas(16) uint8_t fifoData[16];
         _mm_storeu_si128(reinterpret_cast<__m128i *>(fifoData), value);
+        if (s_vif1StreamHook != nullptr &&
+            s_vif1StreamHook(*this, std::vector<uint8_t>(fifoData, fifoData + sizeof(fifoData))))
+            return;
         processVIF1Data(fifoData, sizeof(fifoData));
         return;
     }
@@ -2486,6 +2499,48 @@ void PS2Memory::processPendingTransfers()
     const bool hadVif1 = !m_pendingVif1Transfers.empty();
     for (auto &p : m_pendingVif1Transfers)
     {
+        if (s_vif1StreamHook != nullptr)
+        {
+            // The host processes the send on its VIF1/VU1 thread: hand over the same bytes the code below would read.
+            std::vector<uint8_t> bytes;
+            if (!p.chainData.empty())
+            {
+                bytes = std::move(p.chainData);
+            }
+            else if (p.qwc > 0)
+            {
+                uint32_t srcPhys = 0;
+                try
+                {
+                    srcPhys = translateAddress(p.srcAddr);
+                }
+                catch (const std::exception &)
+                {
+                    continue;
+                }
+                const uint64_t bytes64 = static_cast<uint64_t>(p.qwc) * 16ull;
+                uint32_t bytesLeft = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
+                const uint8_t *base = p.fromScratchpad ? m_scratchpad : m_rdram;
+                const uint32_t limit = p.fromScratchpad ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
+                bytes.reserve(bytesLeft);
+                while (bytesLeft > 0)
+                {
+                    if (srcPhys >= limit)
+                        srcPhys = 0;
+                    uint32_t chunk = bytesLeft;
+                    if (srcPhys + chunk > limit)
+                        chunk = limit - srcPhys;
+                    if (chunk == 0)
+                        break;
+                    bytes.insert(bytes.end(), base + srcPhys, base + srcPhys + chunk);
+                    bytesLeft -= chunk;
+                    srcPhys += chunk;
+                }
+            }
+            if (!bytes.empty())
+                s_vif1StreamHook(*this, std::move(bytes));
+            continue;
+        }
         if (!p.chainData.empty())
         {
             processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
