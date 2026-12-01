@@ -2,6 +2,7 @@
 #include "ps2recomp/code_generator.h"
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/ps2_recompiler.h"
+#include "ps2recomp/r5900_decoder.h"
 #include "ps2recomp/types.h"
 #include <cstring>
 #include <filesystem>
@@ -2362,6 +2363,98 @@ void register_code_generator_tests()
                      "jalr fallback should not dispatch directly to epilogue tail-jump block");
             t.IsTrue(generated.find("case 0x2018u: goto label_2018;") == std::string::npos,
                      "jalr fallback should not dispatch directly to tail-jump delay slot");
+        });
+
+        tc.Run("VU0 macro VRSQRT divides fs.fsf by sqrt(|ft.ftf|)", [](TestCase &t) {
+            // VRSQRT Q, fs.fsf, ft.ftf = fs / sqrt(|ft|). The numerator was once dropped (Q = 1/sqrt(ft)),
+            // which only showed when a game passed something other than vf0w: Kessen II's cloth
+            // spring passes the negated rest length in vf31x, and the cape lost its rest length.
+            auto encode = [](uint32_t fs, uint32_t fsf, uint32_t ft, uint32_t ftf) {
+                const uint32_t s2op = VU0_S2_VRSQRT; // 0x3A
+                return (OPCODE_COP2 << 26) | (1u << 25) | (ftf << 23) | (fsf << 21) | (ft << 16) | (fs << 11) |
+                       ((s2op >> 2) << 6) | (0x3Cu | (s2op & 0x3u));
+            };
+            t.Equals(encode(31, 0, 7, 0), 0x4a07fbbeu, "encoding helper should match vrsqrt $Q, $vf31x, $vf7x");
+
+            R5900Decoder decoder;
+            CodeGenerator gen({}, {});
+            struct Case { uint32_t fs, fsf, ft, ftf; };
+            for (const Case c : {Case{31, 0, 7, 0}, Case{3, 1, 9, 2}, Case{12, 3, 5, 1}})
+            {
+                const Instruction inst = decoder.decodeInstruction(0x7000, encode(c.fs, c.fsf, c.ft, c.ftf));
+                const std::string code = gen.translateInstruction(inst);
+                printGeneratedCode("VRSQRT non-unit numerator", code);
+                const std::string fsRead = "_mm_shuffle_ps(ctx->vu0_vf[" + std::to_string(c.fs) + "], ctx->vu0_vf[" +
+                                           std::to_string(c.fs) + "], _MM_SHUFFLE(0,0,0," + std::to_string(c.fsf) + "))";
+                const std::string ftRead = "_mm_shuffle_ps(ctx->vu0_vf[" + std::to_string(c.ft) + "], ctx->vu0_vf[" +
+                                           std::to_string(c.ft) + "], _MM_SHUFFLE(0,0,0," + std::to_string(c.ftf) + "))";
+                t.IsTrue(code.find("float fs = _mm_cvtss_f32(" + fsRead + ")") != std::string::npos,
+                         "VRSQRT must read the numerator from fs and its fsf lane");
+                t.IsTrue(code.find("float ft = _mm_cvtss_f32(" + ftRead + ")") != std::string::npos,
+                         "VRSQRT must read the radicand from ft and its ftf lane");
+                t.IsTrue(code.find("sqrtf(fabsf(ft))") != std::string::npos,
+                         "VRSQRT takes the root of |ft|, as the hardware does");
+                t.IsTrue(code.find("(fs / den)") != std::string::npos, "VRSQRT must divide fs by the root");
+                t.IsTrue(code.find("1.0f / sqrtf") == std::string::npos, "VRSQRT must not assume a numerator of 1");
+            }
+        });
+
+        tc.Run("VU0 macro VDIV by zero gives +-max float by the XOR of the signs", [](TestCase &t) {
+            // The VU has no infinities: DIV with a zero divisor sets Q to +-FLT_MAX, signed by
+            // sign(fs) XOR sign(ft), as the VU1 core does. The translator once gave Q = 0.
+            auto encode = [](uint32_t fs, uint32_t fsf, uint32_t ft, uint32_t ftf) {
+                const uint32_t s2op = VU0_S2_VDIV; // 0x38
+                return (OPCODE_COP2 << 26) | (1u << 25) | (ftf << 23) | (fsf << 21) | (ft << 16) | (fs << 11) |
+                       ((s2op >> 2) << 6) | (0x3Cu | (s2op & 0x3u));
+            };
+            R5900Decoder decoder;
+            CodeGenerator gen({}, {});
+            struct Case { uint32_t fs, fsf, ft, ftf; };
+            for (const Case c : {Case{0, 3, 5, 0}, Case{5, 2, 6, 2}, Case{12, 1, 3, 3}})
+            {
+                const Instruction inst = decoder.decodeInstruction(0x7000, encode(c.fs, c.fsf, c.ft, c.ftf));
+                const std::string code = gen.translateInstruction(inst);
+                printGeneratedCode("VDIV", code);
+                const std::string fsRead = "_mm_shuffle_ps(ctx->vu0_vf[" + std::to_string(c.fs) + "], ctx->vu0_vf[" +
+                                           std::to_string(c.fs) + "], _MM_SHUFFLE(0,0,0," + std::to_string(c.fsf) + "))";
+                const std::string ftRead = "_mm_shuffle_ps(ctx->vu0_vf[" + std::to_string(c.ft) + "], ctx->vu0_vf[" +
+                                           std::to_string(c.ft) + "], _MM_SHUFFLE(0,0,0," + std::to_string(c.ftf) + "))";
+                t.IsTrue(code.find("float fs = _mm_cvtss_f32(" + fsRead + ")") != std::string::npos,
+                         "VDIV must read the numerator from fs and its fsf lane");
+                t.IsTrue(code.find("float ft = _mm_cvtss_f32(" + ftRead + ")") != std::string::npos,
+                         "VDIV must read the divisor from ft and its ftf lane");
+                t.IsTrue(code.find("(ft != 0.0f) ? (fs / ft)") != std::string::npos, "VDIV must divide fs by ft");
+                t.IsTrue(code.find("(std::signbit(fs) != std::signbit(ft)) ? -3.402823466e+38f : 3.402823466e+38f") !=
+                             std::string::npos,
+                         "VDIV by zero must give +-max float by the XOR of the signs");
+                t.IsTrue(code.find(": 0.0f;") == std::string::npos, "VDIV by zero must not give 0");
+            }
+        });
+
+        tc.Run("VU0 macro VSQRT takes the root of |ft.ftf|", [](TestCase &t) {
+            // SQRT of a negative input gives sqrt(|x|) (and sets the I flag), as the VU1 core does.
+            // The translator once clamped negative inputs to 0.
+            auto encode = [](uint32_t ft, uint32_t ftf) {
+                const uint32_t s2op = VU0_S2_VSQRT; // 0x39
+                return (OPCODE_COP2 << 26) | (1u << 25) | (ftf << 23) | (ft << 16) | ((s2op >> 2) << 6) |
+                       (0x3Cu | (s2op & 0x3u));
+            };
+            t.Equals(encode(4, 0), 0x4a0403bdu, "encoding helper should match vsqrt $Q, $vf4x");
+            R5900Decoder decoder;
+            CodeGenerator gen({}, {});
+            for (const auto [ft, ftf] : {std::pair<uint32_t, uint32_t>{4, 0}, {4, 3}, {1, 2}})
+            {
+                const Instruction inst = decoder.decodeInstruction(0x7000, encode(ft, ftf));
+                const std::string code = gen.translateInstruction(inst);
+                printGeneratedCode("VSQRT", code);
+                const std::string ftRead = "_mm_shuffle_ps(ctx->vu0_vf[" + std::to_string(ft) + "], ctx->vu0_vf[" +
+                                           std::to_string(ft) + "], _MM_SHUFFLE(0,0,0," + std::to_string(ftf) + "))";
+                t.IsTrue(code.find("float ft = _mm_cvtss_f32(" + ftRead + ")") != std::string::npos,
+                         "VSQRT must read ft and its ftf lane");
+                t.IsTrue(code.find("ctx->vu0_q = sqrtf(fabsf(ft));") != std::string::npos,
+                         "VSQRT takes the root of |ft|, as the hardware does");
+                t.IsTrue(code.find("std::max(0.0f") == std::string::npos, "VSQRT must not clamp negative inputs to 0");
+            }
         });
 
         tc.Run("VU random helpers emit line comments on separate lines", [](TestCase &t) {
