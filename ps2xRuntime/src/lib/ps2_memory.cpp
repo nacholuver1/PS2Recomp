@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <algorithm>
 #include <string>
@@ -24,17 +25,36 @@ void ps2xSetExternalVu0Memory(uint8_t *code, uint8_t *data) noexcept
     s_externalVu0Data = data;
 }
 // Spare DMA chain buffers, reused (Kessen II 2026-11-30 battle profile: each chain send grew a fresh vector by
-// repeated inserts, reallocating and copying, then freed it). Game thread only.
+// repeated inserts, reallocating and copying, then freed it). Game thread only, except the returned list below.
 namespace
 {
+    constexpr size_t kMaxSpareChainCapacity = size_t{8} << 20;      // game-thread pool: up to 16 x 8 MB
     std::vector<std::vector<uint8_t>> s_spareChainBuffers;
+
+    // Buffers a VIF1 stream hook took (a host VIF1/VU1 thread) and handed back with ps2xRecycleChainBuffer
+    // (Kessen II 2026-11-30 clash profile: with the hook on, every send regrew its ~4 MB chain from empty).
+    std::mutex s_returnedChainMutex;
+    std::vector<std::vector<uint8_t>> s_returnedChainBuffers;
+    constexpr size_t kMaxReturnedChainBuffers = 8u;                 // returned list: up to 8 x 16 MB
+    constexpr size_t kMaxReturnedChainCapacity = size_t{16} << 20;
+    constexpr size_t kMinReturnedChainCapacity = size_t{64} << 10; // not the 16-byte VIF1_FIFO pieces
 
     std::vector<uint8_t> takeChainBuffer()
     {
-        if (s_spareChainBuffers.empty())
-            return {};
-        std::vector<uint8_t> buf = std::move(s_spareChainBuffers.back());
-        s_spareChainBuffers.pop_back();
+        std::vector<uint8_t> buf;
+        if (!s_spareChainBuffers.empty())
+        {
+            buf = std::move(s_spareChainBuffers.back());
+            s_spareChainBuffers.pop_back();
+        }
+        else
+        {
+            std::lock_guard<std::mutex> lock(s_returnedChainMutex);
+            if (s_returnedChainBuffers.empty())
+                return {};
+            buf = std::move(s_returnedChainBuffers.back());
+            s_returnedChainBuffers.pop_back();
+        }
         buf.clear();
         return buf;
     }
@@ -44,9 +64,28 @@ namespace
     {
         for (auto &t : transfers)
         {
-            if (t.chainData.capacity() != 0u && s_spareChainBuffers.size() < 16u && t.chainData.capacity() <= (8u << 20))
+            if (t.chainData.capacity() != 0u && s_spareChainBuffers.size() < 16u && t.chainData.capacity() <= kMaxSpareChainCapacity)
                 s_spareChainBuffers.push_back(std::move(t.chainData));
         }
+    }
+}
+
+// Any thread: give back a buffer a VIF1 stream hook received, once the host has finished with its bytes. Buffers
+// that are too small, too big, or over the list's limit are freed here, on the caller's thread.
+void ps2xRecycleChainBuffer(std::vector<uint8_t> &&buf) noexcept
+{
+    const size_t cap = buf.capacity();
+    if (cap < kMinReturnedChainCapacity || cap > kMaxReturnedChainCapacity)
+        return;
+    try
+    {
+        std::lock_guard<std::mutex> lock(s_returnedChainMutex);
+        if (s_returnedChainBuffers.size() >= kMaxReturnedChainBuffers)
+            return;
+        s_returnedChainBuffers.push_back(std::move(buf));
+    }
+    catch (...)
+    {
     }
 }
 
@@ -2502,6 +2541,7 @@ void PS2Memory::processPendingTransfers()
         if (s_vif1StreamHook != nullptr)
         {
             // The host processes the send on its VIF1/VU1 thread: hand over the same bytes the code below would read.
+            // The host gives the buffer back with ps2xRecycleChainBuffer.
             std::vector<uint8_t> bytes;
             if (!p.chainData.empty())
             {
@@ -2522,6 +2562,7 @@ void PS2Memory::processPendingTransfers()
                 uint32_t bytesLeft = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
                 const uint8_t *base = p.fromScratchpad ? m_scratchpad : m_rdram;
                 const uint32_t limit = p.fromScratchpad ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
+                bytes = takeChainBuffer();
                 bytes.reserve(bytesLeft);
                 while (bytesLeft > 0)
                 {
