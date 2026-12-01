@@ -21,6 +21,14 @@ extern "C"
 
 #include "Syscalls/Helpers/State.h"
 
+#include <atomic>
+
+// Pictures handed to the game by sceMpegGetPicture: a host can tell from it changing that a movie is on
+// screen (for example to show movies at their own 4:3 shape on a widescreen display). Declared by its users:
+//   uint64_t ps2MpegPictureCount();
+static std::atomic<uint64_t> g_mpegPictures{0};
+uint64_t ps2MpegPictureCount() { return g_mpegPictures.load(std::memory_order_relaxed); }
+
 namespace ps2_stubs
 {
     namespace
@@ -2724,6 +2732,7 @@ namespace ps2_stubs
 
     void sceMpegGetPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        g_mpegPictures.fetch_add(1u, std::memory_order_relaxed);
         getMpegPicture(rdram, ctx, runtime, true, true);
     }
 

@@ -10,6 +10,11 @@
 // are compiled into all generated code.
 void (*g_ps2xPadDelivered)(int port, const uint8_t *data, bool usedBackend) = nullptr;
 
+// Host rumble: called with the six actuator bytes the game passes to scePadSetActDirect (with the usual
+// scePadSetActAlign: byte 0 the small motor on/off, byte 1 the large motor 0-255). Set by the host; declared
+// by its users as: extern void (*g_ps2xPadActDirect)(int port, const uint8_t *act);
+void (*g_ps2xPadActDirect)(int port, const uint8_t *act) = nullptr;
+
 namespace ps2_stubs
 {
     namespace
@@ -794,8 +799,12 @@ namespace ps2_stubs
 
     void scePadSetActDirect(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)rdram;
         (void)runtime;
+        if (g_ps2xPadActDirect)
+        {
+            if (const uint8_t *act = getMemPtr(rdram, getRegU32(ctx, 6)))
+                g_ps2xPadActDirect(static_cast<int>(getRegU32(ctx, 4)), act);
+        }
         setReturnS32(ctx, 1);
     }
 
