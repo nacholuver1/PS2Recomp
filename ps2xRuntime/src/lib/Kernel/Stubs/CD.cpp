@@ -3,8 +3,21 @@
 #include "MPEG.h"
 #include "runtime/ee_scheduler.h"
 
+#include <atomic>
 #include <chrono>
 #include <thread>
+
+// Diagnostics (Kessen II, 2026-11-30, PS2X_PERF_LOG stall trace): CD reads and blocking stream waits, read from
+// another host thread by ps2xCdPerfCounters(); declared where it is used, not in a header.
+static std::atomic<uint64_t> g_cdPerf[5] = {}; // reads, read sectors, stream reads, stream waits, stream wait VBlanks
+static const bool g_cdPerfOn = std::getenv("PS2X_PERF_LOG") != nullptr; // counted only with the perf log
+// out[0] sceCdRead calls, out[1] their sectors, out[2] sceCdStRead calls, out[3] blocking stream waits,
+// out[4] VBlanks those waits asked for (wake tick - now). All totals.
+void ps2xCdPerfCounters(uint64_t out[5]) noexcept
+{
+    for (int i = 0; i < 5; ++i)
+        out[i] = g_cdPerf[i].load(std::memory_order_relaxed);
+}
 
 namespace ps2_stubs
 {
@@ -86,6 +99,11 @@ namespace ps2_stubs
 
         void cdReadCompleted(R5900Context *ctx, PS2Runtime *runtime, uint32_t sectors)
         {
+            if (g_cdPerfOn)
+            {
+                g_cdPerf[0].fetch_add(1u, std::memory_order_relaxed);
+                g_cdPerf[1].fetch_add(sectors, std::memory_order_relaxed);
+            }
             if (const uint32_t us = cdReadMicrosPerSector(); us != 0u && sectors != 0u)
             {
                 const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(uint64_t(us) * sectors);
@@ -904,6 +922,12 @@ namespace ps2_stubs
                     const uint32_t buffered = bufferedCdStreamSectors(runtime);
                     const uint32_t needed = wakeSectors > buffered ? wakeSectors - buffered : 1u;
                     const uint64_t wakeTick = cdStreamWakeTickForSectors(runtime, needed);
+                    if (g_cdPerfOn)
+                    {
+                        g_cdPerf[3].fetch_add(1u, std::memory_order_relaxed);
+                        const uint64_t nowTick = currentCdStreamTick(runtime);
+                        g_cdPerf[4].fetch_add(wakeTick > nowTick ? wakeTick - nowTick : 0u, std::memory_order_relaxed);
+                    }
                     runtime->eeScheduler().waitVSync(
                         wakeTick - 1u,
                         -1,
@@ -977,6 +1001,8 @@ namespace ps2_stubs
 
     void sceCdStRead(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (g_cdPerfOn)
+            g_cdPerf[2].fetch_add(1u, std::memory_order_relaxed);
         const uint32_t requestedSectors = getRegU32(ctx, 4);
         const uint32_t buffer = getRegU32(ctx, 5);
         const uint32_t mode = getRegU32(ctx, 6);
