@@ -59,6 +59,16 @@ static constexpr int HOST_WINDOW_HEIGHT = 544;
 static constexpr int HOST_WINDOW_WIDTH = FB_WIDTH;
 static constexpr int HOST_WINDOW_HEIGHT = DEFAULT_DISPLAY_HEIGHT;
 #endif
+// Display aspect of the presented picture (width / height). 0 keeps the frame's own pixel aspect.
+// Games with a widescreen projection (Hor+) set 16/9 so the window shows the picture unsquashed.
+// Set before PS2Runtime::initialize() so the window opens at that shape. Declared by its callers:
+//   void ps2SetDisplayAspect(float aspect);
+static std::atomic<float> g_displayAspect{0.0f};
+void ps2SetDisplayAspect(float aspect)
+{
+    g_displayAspect.store(aspect > 0.0f ? aspect : 0.0f, std::memory_order_relaxed);
+}
+
 struct ElfHeader
 {
     uint32_t magic;
@@ -388,6 +398,19 @@ namespace
     }
 }
 
+// The frame texture follows the size of what is uploaded: a host GS can hand over an upscaled frame
+// (PCSX2's hardware GS at 2x: 1280x896), which used to be cut to its top-left 640x512.
+static void EnsureFrameTextureSize(Texture2D &tex, int width, int height)
+{
+    if (tex.width == width && tex.height == height)
+        return;
+    UnloadTexture(tex);
+    Image blank = GenImageColor(width, height, BLANK);
+    tex = LoadTextureFromImage(blank);
+    UnloadImage(blank);
+    SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
+}
+
 static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
 {
     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
@@ -459,14 +482,11 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         if (hostGs.copyFrame(hostGs.user, s_scratch, hostWidth, hostHeight) && hostWidth != 0u && hostHeight != 0u &&
             s_scratch.size() >= static_cast<size_t>(hostWidth) * hostHeight * 4u)
         {
-            const uint32_t copyWidth = std::min<uint32_t>(hostWidth, FB_WIDTH);
-            const uint32_t copyHeight = std::min<uint32_t>(hostHeight, FB_HEIGHT);
-            std::fill(s_uploadBuffer.begin(), s_uploadBuffer.end(), 0u);
-            for (uint32_t y = 0; y < copyHeight; ++y)
-                std::memcpy(s_uploadBuffer.data() + static_cast<size_t>(y) * FB_WIDTH * 4u,
-                            s_scratch.data() + static_cast<size_t>(y) * hostWidth * 4u,
-                            static_cast<size_t>(copyWidth) * 4u);
-            UpdateTexture(tex, s_uploadBuffer.data());
+            // The whole host frame, at its own size (an upscaled frame stays sharp and complete).
+            const uint32_t copyWidth = hostWidth;
+            const uint32_t copyHeight = hostHeight;
+            EnsureFrameTextureSize(tex, static_cast<int>(hostWidth), static_cast<int>(hostHeight));
+            UpdateTexture(tex, s_scratch.data());
             outWidth = copyWidth;
             outHeight = copyHeight;
             s_lastWidth = copyWidth;
@@ -509,6 +529,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                                                    &sourceFbp,
                                                    &usedPreferredDisplaySource))
     {
+        EnsureFrameTextureSize(tex, FB_WIDTH, FB_HEIGHT);
         Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
         UpdateTexture(tex, blank.data);
         UnloadImage(blank);
@@ -593,6 +614,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         }
     }
 
+    EnsureFrameTextureSize(tex, FB_WIDTH, FB_HEIGHT);
     UpdateTexture(tex, s_uploadBuffer.data());
     outWidth = width;
     outHeight = height;
@@ -877,7 +899,9 @@ bool PS2Runtime::initialize(const char *title)
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
 #else
         SetConfigFlags(FLAG_WINDOW_RESIZABLE);
-        InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
+        const float aspect = g_displayAspect.load(std::memory_order_relaxed);
+        const int windowWidth = aspect > 0.0f ? static_cast<int>(HOST_WINDOW_HEIGHT * aspect + 0.5f) : HOST_WINDOW_WIDTH;
+        InitWindow(windowWidth, HOST_WINDOW_HEIGHT, title);
         InitAudioDevice();
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
 #endif
@@ -2569,8 +2593,33 @@ void PS2Runtime::postEeEvent(EeEvent event)
     m_eeScheduler->postEvent(event);
 }
 
+// PS2X_LOOP_CYCLES=K (Kessen II 2026-11-30, team meeting 23c): the guest cycles a loop back-edge checkpoint
+// charges instead of the default 32 (generated code passes the default; every loop in resident and overlay code).
+// A flat 32 per iteration overcharges tight loops (a 5-instruction list walk cost ~6x what PCSX2 charges) and made a
+// game's allocator hitch for 100+ ms; the host sets it (Kessen II's player mode: 8). Unset = unchanged (32).
+// Read once, at the first checkpoint.
+static int64_t loopCyclesSetting() noexcept
+{
+    // A function-local static: read at the first checkpoint, after the host has set the variable in main().
+    static const int64_t value = []() -> int64_t
+    {
+        const char *v = std::getenv("PS2X_LOOP_CYCLES");
+        if (v == nullptr || *v == 0)
+            return -1;
+        char *end = nullptr;
+        const long long k = std::strtoll(v, &end, 10);
+        return (end != v && *end == 0 && k >= 0 && k <= 1024) ? k : -1; // not a number in range: keep the default
+    }();
+    return value;
+}
+
 bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
 {
+    if (cycles == 32u)
+    {
+        if (const int64_t k = loopCyclesSetting(); k >= 0)
+            cycles = static_cast<uint32_t>(k);
+    }
     return m_eeScheduler->checkpointDue(cycles);
 }
 
@@ -2803,8 +2852,11 @@ void PS2Runtime::run()
         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
         const float screenWidth = static_cast<float>(GetScreenWidth());
         const float screenHeight = static_cast<float>(GetScreenHeight());
-        const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
-        const float dstWidth = srcWidth * scale;
+        // Fit a box of the display aspect (or the frame's own) into the window, centred.
+        const float aspect = g_displayAspect.load(std::memory_order_relaxed);
+        const float boxWidth = aspect > 0.0f ? srcHeight * aspect : srcWidth;
+        const float scale = std::min(screenWidth / boxWidth, screenHeight / srcHeight);
+        const float dstWidth = boxWidth * scale;
         const float dstHeight = srcHeight * scale;
         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
         const Rectangle dstRect{
