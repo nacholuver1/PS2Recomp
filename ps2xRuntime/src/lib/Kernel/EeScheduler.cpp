@@ -39,6 +39,11 @@ static std::atomic<uint64_t> g_vblankMaxLateNs{0};
 static std::atomic<uint64_t> g_eeIdleNs{0};
 // out[0] VBlanks with dropped time (total), out[1] largest lateness in ns since the last call (reset by the call),
 // out[2] idle ns (total).
+// Guest EE cycles accounted at checkpoints, without the host-time catch-up (2026-12-01, Kessen II slow-frame
+// split: a work measure per frame, read from the game thread itself). One writer, so a relaxed load+store.
+static std::atomic<uint64_t> g_eeExecCycles{0u};
+uint64_t ps2xEeExecutedCycles() noexcept { return g_eeExecCycles.load(std::memory_order_relaxed); }
+
 void ps2xEeSchedPerfCounters(uint64_t out[3]) noexcept
 {
     out[0] = g_vblankReanchors.load(std::memory_order_relaxed);
@@ -521,6 +526,7 @@ void EeScheduler::advanceGuestCycles(uint32_t cycles) noexcept
 {
     uint64_t elapsed = std::max<uint64_t>(1u, cycles);
     m_eeCycle += elapsed;
+    g_eeExecCycles.store(g_eeExecCycles.load(std::memory_order_relaxed) + elapsed, std::memory_order_relaxed);
     m_hostCatchUpCheckCycles += elapsed;
     if (m_hostCatchUpCheckCycles >= kHostCatchUpCheckCycles)
     {
