@@ -3,6 +3,7 @@
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_host_gs.h"
+#include <cstdlib>
 #include <atomic>
 #include <algorithm>
 #include <cmath>
@@ -11,9 +12,12 @@
 #include <iostream>
 #include <sstream>
 
+void ps2xVu1Sync(int kind) noexcept; // ps2_memory.cpp: VU1 worker-thread wait point (no-op by default)
+
 namespace
 {
     static constexpr uint32_t kHostFrameWidth = 640u;
+
 
     GSPrimReg decodePrimRegister(uint64_t value)
     {
@@ -1068,6 +1072,15 @@ void GS::writeRegister(uint8_t regAddr, uint64_t value)
     const PS2HostGs &host = ps2HostGs();
     if (host.gifPacket)
     {
+        // Ordering guard for PS2X_VU1_SYNCPATH_NOWAIT (see sceGsSyncPath): wait for the VU1 worker's PATH1 first.
+        // Called by the HLE stubs on the game thread, outside the GIF arbiter lock the worker's XGKICK needs.
+        static const bool syncPathNoWait = []
+        {
+            const char *v = std::getenv("PS2X_VU1_SYNCPATH_NOWAIT");
+            return v && v[0] == '1';
+        }();
+        if (syncPathNoWait)
+            ps2xVu1Sync(3);
         alignas(16) uint64_t packet[4] = {
             1ull | (1ull << 15) | (1ull << 60), // NLOOP=1, EOP, FLG=PACKED, NREG=1
             0xEull,                             // REGS: A+D

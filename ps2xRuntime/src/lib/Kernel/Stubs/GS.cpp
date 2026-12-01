@@ -1,6 +1,7 @@
 #include "Common.h"
 #include "GS.h"
 #include "ps2_log.h"
+#include <cstdlib>
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
 #include "runtime/ee_scheduler.h"
@@ -1305,7 +1306,16 @@ namespace ps2_stubs
                 }
             }
 
-            while ((mem.readIORegister(0x10003C00) & 0x1F000003) != 0)
+            // PS2X_VU1_SYNCPATH_NOWAIT=1 (Kessen II, 2026-12-01, proof of concept): with VIF1+VU1 on a worker thread
+            // the data is already handed off, so skip the VIF1_STAT poll (it waits for the worker) and let the game
+            // overlap the worker, as PCSX2 MTVU does. GS::writeRegister then waits for the worker instead, so the
+            // HLE GS stubs' register writes (buffer swap, draw environment) cannot overtake its PATH1 packets.
+            static const bool noWait = []
+            {
+                const char *v = std::getenv("PS2X_VU1_SYNCPATH_NOWAIT");
+                return v && v[0] == '1';
+            }();
+            while (!noWait && (mem.readIORegister(0x10003C00) & 0x1F000003) != 0)
             {
                 if (++count > kTimeout)
                 {
