@@ -2596,7 +2596,7 @@ void PS2Runtime::postEeEvent(EeEvent event)
 // PS2X_LOOP_CYCLES=K (Kessen II 2026-11-30, team meeting 23c): the guest cycles a loop back-edge checkpoint
 // charges instead of the default 32 (generated code passes the default; every loop in resident and overlay code).
 // A flat 32 per iteration overcharges tight loops (a 5-instruction list walk cost ~6x what PCSX2 charges) and made a
-// game's allocator hitch for 100+ ms; the host sets it (Kessen II's player mode: 8). Unset = unchanged (32).
+// game's allocator hitch for 100+ ms; the host sets it (Kessen II's player mode: 4). Unset = unchanged (32).
 // Read once, at the first checkpoint.
 static int64_t loopCyclesSetting() noexcept
 {
