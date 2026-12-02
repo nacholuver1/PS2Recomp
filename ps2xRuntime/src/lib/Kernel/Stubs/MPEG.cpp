@@ -28,6 +28,16 @@ extern "C"
 //   uint64_t ps2MpegPictureCount();
 static std::atomic<uint64_t> g_mpegPictures{0};
 uint64_t ps2MpegPictureCount() { return g_mpegPictures.load(std::memory_order_relaxed); }
+// The last picture handed to the game: (CD stream generation << 32) | its number in display order from the
+// stream's first picture (from its PTS at 30 fps when known, else the count served). A host drawing its own
+// copy of a movie (an upscaled one) picks the matching frame by it. Declared by its users:
+//   uint64_t ps2MpegLastPicture();
+static std::atomic<uint64_t> g_mpegLastPicture{0};
+uint64_t ps2MpegLastPicture() { return g_mpegLastPicture.load(std::memory_order_relaxed); }
+// Height of the last picture handed to the game (a letterboxed movie is shorter than the frame). Declared by its users:
+//   uint32_t ps2MpegPictureHeight();
+static std::atomic<uint32_t> g_mpegPictureHeight{0};
+uint32_t ps2MpegPictureHeight() { return g_mpegPictureHeight.load(std::memory_order_relaxed); }
 
 namespace ps2_stubs
 {
@@ -2876,6 +2886,21 @@ namespace ps2_stubs
                 width = playback.width;
                 height = playback.height;
                 frameCount = playback.picturesServed;
+                {
+                    static uint64_t s_generation = ~0ull;
+                    static int64_t s_firstPts = -1;
+                    const uint64_t generation = g_mpeg_stub_state.cdStreamGeneration;
+                    if (generation != s_generation || frameCount == 0u)
+                    {
+                        s_generation = generation;
+                        s_firstPts = frame.pts90k;
+                    }
+                    uint64_t number = frameCount;
+                    if (frame.pts90k >= 0 && s_firstPts >= 0 && frame.pts90k >= s_firstPts)
+                        number = static_cast<uint64_t>((frame.pts90k - s_firstPts + 1500) / 3000);
+                    g_mpegLastPicture.store((generation << 32) | (number & 0xFFFFFFFFull), std::memory_order_relaxed);
+                    g_mpegPictureHeight.store(static_cast<uint32_t>(frame.height), std::memory_order_relaxed);
+                }
                 playback.picturesServed += 1u;
                 playback.nextPictureTickQ32 = presentationTargetQ32 + frameIntervalQ32;
                 playback.presentationEndTickQ32 = playback.nextPictureTickQ32;

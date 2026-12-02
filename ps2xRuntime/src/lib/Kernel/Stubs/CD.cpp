@@ -9,6 +9,10 @@
 
 // Diagnostics (Kessen II, 2026-11-30, PS2X_PERF_LOG stall trace): CD reads and blocking stream waits, read from
 // another host thread by ps2xCdPerfCounters(); declared where it is used, not in a header.
+// LBN of the last sceCdStStart: a host can tell which streamed file (a movie) is playing. Declared by its users:
+//   uint32_t ps2CdStreamStartLbn();
+static std::atomic<uint32_t> g_cdStStartLbn{0};
+uint32_t ps2CdStreamStartLbn() { return g_cdStStartLbn.load(std::memory_order_relaxed); }
 static std::atomic<uint64_t> g_cdPerf[5] = {}; // reads, read sectors, stream reads, stream waits, stream wait VBlanks
 static const bool g_cdPerfOn = std::getenv("PS2X_PERF_LOG") != nullptr; // counted only with the perf log
 // out[0] sceCdRead calls, out[1] their sectors, out[2] sceCdStRead calls, out[3] blocking stream waits,
@@ -1091,6 +1095,7 @@ namespace ps2_stubs
         }
 
         restartCdStreamAt(lbn, runtime);
+        g_cdStStartLbn.store(lbn, std::memory_order_relaxed);
         g_cdStreamTiming.active = true;
         g_cdStreamTiming.paused = false;
         g_cdStreamTiming.sectorsPerSecond = dvdStreamSectorsPerSecond(spindleControl);

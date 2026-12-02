@@ -68,6 +68,33 @@ void ps2SetDisplayAspect(float aspect)
 {
     g_displayAspect.store(aspect > 0.0f ? aspect : 0.0f, std::memory_order_relaxed);
 }
+// Share of the frame's height shown, centred (1 = all; 0.75 shows a 4:3 picture filling a 16:9 box with the
+// top and bottom eighths cut). Declared by its callers:
+//   void ps2SetDisplayCrop(float visibleHeight);
+static std::atomic<float> g_displayCrop{1.0f};
+void ps2SetDisplayCrop(float visibleHeight)
+{
+    g_displayCrop.store(visibleHeight > 0.05f && visibleHeight < 1.0f ? visibleHeight : 1.0f, std::memory_order_relaxed);
+}
+// The frame being presented, for a host drawing over it from the debug UI callback (only there, on the
+// present thread): its RGBA pixels when a host GS drew it (else null), its size, and the source and screen
+// rectangles it was drawn with (x, y, w, h). Declared by its callers:
+//   bool ps2PresentedFrame(const uint8_t **rgba, uint32_t *w, uint32_t *h, float *src4, float *dst4);
+static const uint8_t *g_presentRgba = nullptr;
+static uint32_t g_presentW = 0u, g_presentH = 0u;
+static float g_presentSrc[4] = {}, g_presentDst[4] = {};
+bool ps2PresentedFrame(const uint8_t **rgba, uint32_t *w, uint32_t *h, float *src4, float *dst4)
+{
+    *rgba = g_presentRgba;
+    *w = g_presentW;
+    *h = g_presentH;
+    for (int i = 0; i < 4; ++i)
+    {
+        src4[i] = g_presentSrc[i];
+        dst4[i] = g_presentDst[i];
+    }
+    return g_presentW != 0u && g_presentH != 0u;
+}
 
 struct ElfHeader
 {
@@ -474,6 +501,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         }
     }
     const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
+    g_presentRgba = nullptr;
     if (const PS2HostGs &hostGs = ps2HostGs(); hostGs.copyFrame)
     {
         // A host GS draws the picture: show its latest frame (it is current every host frame).
@@ -487,6 +515,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
             const uint32_t copyHeight = hostHeight;
             EnsureFrameTextureSize(tex, static_cast<int>(hostWidth), static_cast<int>(hostHeight));
             UpdateTexture(tex, s_scratch.data());
+            g_presentRgba = s_scratch.data();
             outWidth = copyWidth;
             outHeight = copyHeight;
             s_lastWidth = copyWidth;
@@ -2852,19 +2881,26 @@ void PS2Runtime::run()
         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
         const float screenWidth = static_cast<float>(GetScreenWidth());
         const float screenHeight = static_cast<float>(GetScreenHeight());
-        // Fit a box of the display aspect (or the frame's own) into the window, centred.
+        // Fit a box of the display aspect (or the frame's own) into the window, centred. A crop shows only the
+        // middle part of the frame's height, at the same aspect for the box (a zoomed movie).
         const float aspect = g_displayAspect.load(std::memory_order_relaxed);
-        const float boxWidth = aspect > 0.0f ? srcHeight * aspect : srcWidth;
-        const float scale = std::min(screenWidth / boxWidth, screenHeight / srcHeight);
+        const float crop = g_displayCrop.load(std::memory_order_relaxed);
+        const float visHeight = srcHeight * crop;
+        const float boxWidth = aspect > 0.0f ? visHeight * aspect : srcWidth;
+        const float scale = std::min(screenWidth / boxWidth, screenHeight / visHeight);
         const float dstWidth = boxWidth * scale;
-        const float dstHeight = srcHeight * scale;
-        const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
+        const float dstHeight = visHeight * scale;
+        const Rectangle srcRect{0.0f, (srcHeight - visHeight) * 0.5f, srcWidth, visHeight};
         const Rectangle dstRect{
             (screenWidth - dstWidth) * 0.5f,
             (screenHeight - dstHeight) * 0.5f,
             dstWidth,
             dstHeight};
         DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        g_presentW = presentWidth;
+        g_presentH = presentHeight;
+        g_presentSrc[0] = srcRect.x; g_presentSrc[1] = srcRect.y; g_presentSrc[2] = srcRect.width; g_presentSrc[3] = srcRect.height;
+        g_presentDst[0] = dstRect.x; g_presentDst[1] = dstRect.y; g_presentDst[2] = dstRect.width; g_presentDst[3] = dstRect.height;
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);
