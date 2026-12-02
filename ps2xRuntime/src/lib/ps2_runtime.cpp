@@ -2777,6 +2777,13 @@ void PS2Runtime::HandleIntegerOverflow(R5900Context *ctx)
     raiseCop0Exception(ctx, EXCEPTION_INTEGER_OVERFLOW);
 }
 
+// PS2X_PRESENT_NEW_ONLY=1 (proof of concept, for external frame generators such as Lossless Scaling): the window
+// presents only when the picture changed, so a 30 fps game reaches the capture as 30 distinct frames. An unchanged
+// picture is presented again after 100 ms (overlays). Between presents input is polled, which drops raylib's one-shot
+// key edges, so a key press or a resize forces a present before the next poll (window hotkeys read it there).
+static uint64_t (*g_presentSeqSource)() = nullptr;
+void ps2SetPresentSeqSource(uint64_t (*source)()) { g_presentSeqSource = source; }
+
 void PS2Runtime::run()
 {
     m_stopRequested.store(false, std::memory_order_relaxed);
@@ -2836,6 +2843,17 @@ void PS2Runtime::run()
         }
         gameThreadFinished.store(true, std::memory_order_release); });
 
+    const char *newOnlySetting = std::getenv("PS2X_PRESENT_NEW_ONLY");
+    const bool presentNewOnly = newOnlySetting && newOnlySetting[0] == '1';
+    if (presentNewOnly)
+        SetTargetFPS(0); // paced by the game's frames, not a host timer
+    uint64_t lastSeq = std::numeric_limits<uint64_t>::max();
+    std::vector<uint8_t> lastPixels;
+    auto lastPresent = std::chrono::steady_clock::now();
+    auto statStart = lastPresent;
+    bool forcePresent = false;
+    uint32_t statNew = 0u, statRefresh = 0u, statSame = 0u, statShort = 0u, statLong = 0u;
+
     uint64_t tick = 0;
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
@@ -2873,7 +2891,66 @@ void PS2Runtime::run()
         });
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
+        const auto idle = [&]()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            PollInputEvents(); // EndDrawing normally does this
+            if (GetKeyPressed() != 0 || IsWindowResized())
+                forcePresent = true;
+            return WindowShouldClose();
+        };
+        bool refreshDue = false;
+        if (presentNewOnly)
+        {
+            const uint64_t seq = g_presentSeqSource ? g_presentSeqSource() : m_eeScheduler->currentVSyncTick();
+            refreshDue = forcePresent || std::chrono::steady_clock::now() - lastPresent >= std::chrono::milliseconds(100);
+            forcePresent = false;
+            if (seq == lastSeq && !refreshDue)
+            {
+                if (idle())
+                {
+                    requestStop();
+                    break;
+                }
+                continue;
+            }
+            lastSeq = seq;
+        }
         UploadFrame(frameTex, this, presentWidth, presentHeight);
+        if (presentNewOnly)
+        {
+            // A new GS frame can hold the same picture (the game draws at 30, the GS presents more often).
+            const size_t bytes = g_presentRgba ? static_cast<size_t>(presentWidth) * presentHeight * 4u : 0u;
+            const bool same = bytes != 0u && lastPixels.size() == bytes && std::memcmp(lastPixels.data(), g_presentRgba, bytes) == 0;
+            if (same && !refreshDue)
+            {
+                ++statSame;
+                if (idle())
+                {
+                    requestStop();
+                    break;
+                }
+                continue;
+            }
+            if (bytes != 0u && !same)
+                lastPixels.assign(g_presentRgba, g_presentRgba + bytes);
+            const auto now = std::chrono::steady_clock::now();
+            const double gapMs = std::chrono::duration<double, std::milli>(now - lastPresent).count();
+            lastPresent = now;
+            ++(same ? statRefresh : statNew);
+            if (!same && gapMs < 25.0)
+                ++statShort;
+            if (!same && gapMs > 42.0)
+                ++statLong;
+            const double seconds = std::chrono::duration<double>(now - statStart).count();
+            if (seconds >= 5.0)
+            {
+                std::fprintf(stderr, "[present] new_fps=%.1f refresh_fps=%.1f same_skipped_fps=%.1f gaps_under_25ms=%u over_42ms=%u\n",
+                             statNew / seconds, statRefresh / seconds, statSame / seconds, statShort, statLong);
+                statStart = now;
+                statNew = statRefresh = statSame = statShort = statLong = 0u;
+            }
+        }
 
         BeginDrawing();
         ClearBackground(BLACK);
@@ -2906,6 +2983,8 @@ void PS2Runtime::run()
             m_debugUiDrawCallback(*this, m_debugUiUserData);
         }
         EndDrawing();
+        if (presentNewOnly && (GetKeyPressed() != 0 || IsWindowResized()))
+            forcePresent = true; // a key EndDrawing's own poll took
 
         if (WindowShouldClose())
         {
