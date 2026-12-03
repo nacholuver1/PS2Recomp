@@ -449,6 +449,159 @@ namespace
         }
         return true;
     }
+
+    // Kessen II freeze fix B (docs/freeze-fix-plan.md): what the scheduler's event pass does and in what order.
+    // Trace marks: 1 first guest function, 9 the function it returns to, others as noted per test.
+    constexpr uint32_t kPassMainPc = 0x00161000u;
+    constexpr uint32_t kPassNextPc = 0x00161010u;
+    constexpr uint32_t kPassLastPc = 0x00161020u;
+    constexpr uint32_t kPassIntc2Pc = 0x00161030u;
+    constexpr uint32_t kPassIntc3Pc = 0x00161040u;
+    constexpr uint32_t kPassAlarmPc = 0x00161050u;
+    constexpr uint32_t kPassTimerPc = 0x00161060u;
+    constexpr uint32_t kPassThreadPc = 0x00161070u;
+    constexpr uint64_t kPassAlarmTickCycles = 18875u; // just over 64 us of EE cycles
+
+    std::vector<int> g_passTrace;
+    bool g_passCheckpointDue = false;
+    uint64_t g_passVSyncTick = 0u; // VBlanks seen when the cause-3 handler ran
+    std::chrono::steady_clock::time_point g_passAlarmSet{};
+    std::chrono::steady_clock::duration g_passAlarmElapsed{};
+
+    void passMark(R5900Context *ctx, int mark, uint32_t nextPc)
+    {
+        g_passTrace.push_back(mark);
+        ctx->pc = nextPc;
+    }
+
+    void passLast(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        passMark(ctx, 9, 0u);
+        runtime->requestStop();
+    }
+    void passIntc2(uint8_t *, R5900Context *ctx, PS2Runtime *) { passMark(ctx, 2, 0u); }
+    void passIntc3(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_passVSyncTick = runtime->eeScheduler().currentVSyncTick();
+        passMark(ctx, 3, 0u);
+    }
+    void passAlarm(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        g_passAlarmElapsed = std::chrono::steady_clock::now() - g_passAlarmSet;
+        passMark(ctx, static_cast<int>(getRegU32(ctx, 6)), 0u);
+    }
+    void passTimer(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        PS2Memory &memory = runtime->memory();
+        memory.writeIORegister(kTimer2Mode, memory.readIORegister(kTimer2Mode) | kTimerModeEquf);
+        passMark(ctx, 11, 0u);
+    }
+    void passThread(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        passMark(ctx, 4, 0u);
+        runtime->eeScheduler().exitCurrent(false);
+    }
+
+    void passPostEvent(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeScheduler &scheduler = runtime->eeScheduler();
+        scheduler.addIrqHandler(false, 3u, kPassIntc3Pc, true, 0u, 0u, 0u);
+        std::thread([&scheduler]() { scheduler.postEvent(EeEvent{EeEventType::VBlankEnd, 0u, 0u}); }).join();
+        g_passCheckpointDue = scheduler.checkpointDue(1u);
+        passMark(ctx, 1, kPassLastPc);
+    }
+
+    void passEarlyDeadline(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeScheduler &scheduler = runtime->eeScheduler();
+        g_passAlarmSet = std::chrono::steady_clock::now();
+        scheduler.setAlarm(500u, kPassAlarmPc, 5u, 0u, 0u); // 32 ms of host time
+        scheduler.accountCycles(static_cast<uint32_t>(500u * kPassAlarmTickCycles));
+        passMark(ctx, 1, kPassLastPc);
+    }
+
+    void passOrder(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeScheduler &scheduler = runtime->eeScheduler();
+        scheduler.addIrqHandler(false, 2u, kPassIntc2Pc, true, 0u, 0u, 0u);
+        scheduler.addIrqHandler(false, 3u, kPassIntc3Pc, true, 0u, 0u, 0u);
+        scheduler.setAlarm(300u, kPassAlarmPc, 7u, 0u, 0u); // after VBlank start and end
+        scheduler.setAlarm(100u, kPassAlarmPc, 5u, 0u, 0u); // before VBlank start
+        scheduler.setAlarm(262u, kPassAlarmPc, 6u, 0u, 0u); // between start and end
+        std::this_thread::sleep_for(std::chrono::milliseconds(40)); // everything is past on the host clock
+        scheduler.accountCycles(5'900'000u);                        // 20 ms: one VBlank, three alarms
+        passMark(ctx, 1, kPassLastPc);
+    }
+
+    void passNotYetDue(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        runtime->eeScheduler().setAlarm(100u, kPassAlarmPc, 5u, 0u, 0u);
+        passMark(ctx, 1, kPassNextPc);
+    }
+    void passNowDue(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        runtime->eeScheduler().accountCycles(static_cast<uint32_t>(100u * kPassAlarmTickCycles));
+        passMark(ctx, 8, kPassLastPc);
+    }
+
+    void passTimerStart(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeScheduler &scheduler = runtime->eeScheduler();
+        scheduler.addIrqHandler(false, 11u, kPassTimerPc, true, 0u, 0u, 0u);
+        PS2Memory &memory = runtime->memory();
+        memory.writeIORegister(kTimer2Count, 0u);
+        memory.writeIORegister(kTimer2Compare, 8u);
+        memory.writeIORegister(kTimer2Mode,
+                               kTimerModeBusClockDiv256 | kTimerModeCue | kTimerModeCmpe | kTimerModeEquf);
+        scheduler.accountCycles(100000u);
+        passMark(ctx, 1, kPassLastPc);
+    }
+
+    void passStopEvent(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeScheduler &scheduler = runtime->eeScheduler();
+        std::thread([&scheduler]() { scheduler.postEvent(EeEvent{EeEventType::Stop, 0u, 0u}); }).join();
+        passMark(ctx, 1, kPassLastPc);
+    }
+
+    void passPreempt(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeScheduler &scheduler = runtime->eeScheduler();
+        int oldPriority = 0;
+        scheduler.changePriority(EeScheduler::kMainThreadId, 50, false, oldPriority);
+        EeThreadCreateParams params{};
+        params.entry = kPassThreadPc;
+        params.stack = 0x1C000u;
+        params.stackSize = 0x1000u;
+        params.priority = 10;
+        // No transferIfRequested: only the event pass after this function can apply the preemption.
+        scheduler.startThread(scheduler.createThread(params), 0u, *ctx, false);
+        passMark(ctx, 1, kPassLastPc);
+    }
+
+    std::vector<int> runEventPass(TestEnv &env, PS2Runtime::RecompiledFunction first)
+    {
+        env.runtime.memory().initialize();
+        env.runtime.registerFunction(kPassMainPc, first);
+        env.runtime.registerFunction(kPassNextPc, passNowDue);
+        env.runtime.registerFunction(kPassLastPc, passLast);
+        env.runtime.registerFunction(kPassIntc2Pc, passIntc2);
+        env.runtime.registerFunction(kPassIntc3Pc, passIntc3);
+        env.runtime.registerFunction(kPassAlarmPc, passAlarm);
+        env.runtime.registerFunction(kPassTimerPc, passTimer);
+        env.runtime.registerFunction(kPassThreadPc, passThread);
+        g_passTrace.clear();
+        g_passCheckpointDue = false;
+        g_passVSyncTick = 0u;
+        g_passAlarmElapsed = {};
+        R5900Context mainContext{};
+        mainContext.pc = kPassMainPc;
+        EeScheduler &scheduler = env.runtime.eeScheduler();
+        scheduler.setHostTimeCatchUp(false); // only the cycles a test accounts move guest time
+        scheduler.reset(env.rdram.data(), mainContext);
+        scheduler.run();
+        return g_passTrace;
+    }
 }
 
 void register_ps2_runtime_interrupt_tests()
@@ -897,6 +1050,55 @@ void register_ps2_runtime_interrupt_tests()
                       "the scheduler stop path should not throw");
 
             cleanupRuntime(env);
+        });
+    });
+
+    MiniTest::Case("PS2EeEventPass", [](TestCase &tc)
+    {
+        tc.Run("an event posted from another thread is processed at the next pass", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(runEventPass(env, passPostEvent) == std::vector<int>({1, 3, 9}), "handler runs before guest code resumes");
+            t.IsTrue(g_passCheckpointDue, "a posted event makes the next checkpoint due");
+            t.Equals(g_passVSyncTick, static_cast<uint64_t>(0u), "processed at once, not at the next VBlank deadline");
+        });
+
+        tc.Run("a deadline due in cycles but early in host time still waits", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(runEventPass(env, passEarlyDeadline) == std::vector<int>({1, 5, 9}), "alarm fires at the pass");
+            t.IsTrue(g_passAlarmElapsed >= std::chrono::milliseconds(32), "not before its host time");
+        });
+
+        tc.Run("alarms and VBlank start and end fire in order", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(runEventPass(env, passOrder) == std::vector<int>({1, 5, 2, 6, 7, 3, 9}),
+                     "alarm, VBlank start, alarm, alarm, then VBlank end");
+        });
+
+        tc.Run("a deadline not yet due stays queued until its cycle", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(runEventPass(env, passNotYetDue) == std::vector<int>({1, 8, 5, 9}), "alarm only after its cycles");
+        });
+
+        tc.Run("an EE timer interrupt is dispatched at the next pass", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(runEventPass(env, passTimerStart) == std::vector<int>({1, 11, 9}), "timer handler before guest code");
+        });
+
+        tc.Run("a posted stop ends the loop before more guest code runs", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(runEventPass(env, passStopEvent) == std::vector<int>({1}), "nothing after the stop");
+        });
+
+        tc.Run("a preemption that did not raise the checkpoint flag is still applied by the pass", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(runEventPass(env, passPreempt) == std::vector<int>({1, 4, 9}), "higher-priority thread runs first");
         });
     });
 }

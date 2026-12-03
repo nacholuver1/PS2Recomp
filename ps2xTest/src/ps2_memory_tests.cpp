@@ -13,6 +13,9 @@
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <atomic>
+#include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -183,6 +186,95 @@ namespace
             out.push_back(static_cast<uint8_t>(accumulator << (8u - bits)));
         out.resize((out.size() + 31u) / 16u * 16u, 0u);
         return out;
+    }
+
+    // Kessen II freeze fixes (docs/freeze-fix-plan.md): scratchpad access through PS2Runtime (fix C)
+    // and the DMAC completion queue (fix A).
+    void fillScratchpad(PS2Memory &mem)
+    {
+        for (uint32_t i = 0; i < PS2_SCRATCHPAD_SIZE; ++i)
+            mem.getScratchpad()[i] = static_cast<uint8_t>(i * 7u + 3u + (i >> 8));
+    }
+
+    std::vector<uint8_t> copyScratchpad(PS2Memory &mem)
+    {
+        return {mem.getScratchpad(), mem.getScratchpad() + PS2_SCRATCHPAD_SIZE};
+    }
+
+    template <typename T>
+    void toBytes(const T &value, uint8_t (&out)[16])
+    {
+        std::memcpy(out, &value, sizeof(value));
+    }
+
+    void runtimeLoad(PS2Runtime &runtime, R5900Context &ctx, uint32_t width, uint32_t address, uint8_t (&out)[16])
+    {
+        std::memset(out, 0, sizeof(out));
+        uint8_t *rdram = runtime.memory().getRDRAM();
+        switch (width)
+        {
+        case 1: toBytes(runtime.Load8(rdram, &ctx, address), out); break;
+        case 2: toBytes(runtime.Load16(rdram, &ctx, address), out); break;
+        case 4: toBytes(runtime.Load32(rdram, &ctx, address), out); break;
+        case 8: toBytes(runtime.Load64(rdram, &ctx, address), out); break;
+        default: toBytes(runtime.Load128(rdram, &ctx, address), out); break;
+        }
+    }
+
+    void memoryLoad(PS2Memory &mem, uint32_t width, uint32_t address, uint8_t (&out)[16])
+    {
+        std::memset(out, 0, sizeof(out));
+        switch (width)
+        {
+        case 1: toBytes(mem.read8(address), out); break;
+        case 2: toBytes(mem.read16(address), out); break;
+        case 4: toBytes(mem.read32(address), out); break;
+        case 8: toBytes(mem.read64(address), out); break;
+        default: toBytes(mem.read128(address), out); break;
+        }
+    }
+
+    template <typename T>
+    T fromBytes(const uint8_t (&in)[16])
+    {
+        T value;
+        std::memcpy(&value, in, sizeof(value));
+        return value;
+    }
+
+    void runtimeStore(PS2Runtime &runtime, R5900Context &ctx, uint32_t width, uint32_t address, const uint8_t (&in)[16])
+    {
+        uint8_t *rdram = runtime.memory().getRDRAM();
+        switch (width)
+        {
+        case 1: runtime.Store8(rdram, &ctx, address, in[0]); break;
+        case 2: runtime.Store16(rdram, &ctx, address, fromBytes<uint16_t>(in)); break;
+        case 4: runtime.Store32(rdram, &ctx, address, fromBytes<uint32_t>(in)); break;
+        case 8: runtime.Store64(rdram, &ctx, address, fromBytes<uint64_t>(in)); break;
+        default: runtime.Store128(rdram, &ctx, address, fromBytes<__m128i>(in)); break;
+        }
+    }
+
+    void memoryStore(PS2Memory &mem, uint32_t width, uint32_t address, const uint8_t (&in)[16])
+    {
+        switch (width)
+        {
+        case 1: mem.write8(address, in[0]); break;
+        case 2: mem.write16(address, fromBytes<uint16_t>(in)); break;
+        case 4: mem.write32(address, fromBytes<uint32_t>(in)); break;
+        case 8: mem.write64(address, fromBytes<uint64_t>(in)); break;
+        default: mem.write128(address, fromBytes<__m128i>(in)); break;
+        }
+    }
+
+    // One-qword scratchpad DMA, which queues one DMAC completion: SPR_FROM = cause 8, SPR_TO = cause 9.
+    void kickSprDma(PS2Memory &mem, uint32_t cause)
+    {
+        const uint32_t channel = cause == 8u ? 0x1000D000u : 0x1000D400u;
+        mem.writeIORegister(channel + 0x10u, 0x00028000u); // MADR
+        mem.writeIORegister(channel + 0x20u, 1u);          // QWC
+        mem.writeIORegister(channel + 0x80u, 0x2000u);     // SADR
+        mem.writeIORegister(channel + 0x00u, 0x100u);      // CHCR.STR
     }
 }
 
@@ -3103,6 +3195,206 @@ void register_ps2_memory_tests()
 
             t.IsTrue(threwRead32, "unaligned read32 should throw");
             t.IsTrue(threwWrite64, "unaligned write64 should throw");
+        });
+    });
+
+    MiniTest::Case("00FreezeFixScratchpad", [](TestCase &tc)
+    {
+        tc.Run("Load/Store of every width match the PS2Memory path at the scratchpad edges and aliases", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+            PS2Memory &mem = runtime.memory();
+            const std::vector<uint8_t> rdramBefore(mem.getRDRAM(), mem.getRDRAM() + 0x8000u);
+
+            uint8_t pattern[16];
+            for (uint32_t i = 0; i < 16u; ++i)
+                pattern[i] = static_cast<uint8_t>(0xA0u + i);
+
+            for (const uint32_t width : {1u, 2u, 4u, 8u, 16u})
+            {
+                const uint32_t addresses[] = {
+                    PS2_SCRATCHPAD_BASE,                                   // first
+                    PS2_SCRATCHPAD_BASE + 0x1230u,                         // middle
+                    PS2_SCRATCHPAD_BASE + PS2_SCRATCHPAD_SIZE - width,     // last valid
+                    PS2_SCRATCHPAD_BASE + PS2_SCRATCHPAD_SIZE,             // first invalid
+                    PS2_SCRATCHPAD_BASE - width,                           // just below
+                    PS2_SCRATCHPAD_ALIAS_BASE + 0x1230u,                   // bit-31 alias
+                    PS2_SCRATCHPAD_ALIAS_BASE + PS2_SCRATCHPAD_SIZE - width,
+                    0x7FFF0000u + 0x1230u};                                // not scratchpad
+                for (const uint32_t address : addresses)
+                {
+                    const std::string where = " width " + std::to_string(width) + " address " + std::to_string(address);
+                    R5900Context ctx{};
+                    ctx.pc = 0x00100000u;
+
+                    fillScratchpad(mem);
+                    uint8_t expected[16];
+                    uint8_t got[16];
+                    memoryLoad(mem, width, address, expected);
+                    runtimeLoad(runtime, ctx, width, address, got);
+                    t.IsTrue(std::memcmp(expected, got, 16) == 0, "load value differs:" + where);
+
+                    const std::vector<uint8_t> before = copyScratchpad(mem);
+                    memoryStore(mem, width, address, pattern);
+                    const std::vector<uint8_t> afterMemory = copyScratchpad(mem);
+                    std::memcpy(mem.getScratchpad(), before.data(), before.size());
+                    runtimeStore(runtime, ctx, width, address, pattern);
+                    t.IsTrue(copyScratchpad(mem) == afterMemory, "store result differs:" + where);
+                    t.IsTrue(ctx.pc == 0x00100000u && ctx.cop0_cause == 0u, "no exception expected:" + where);
+                }
+
+                // Not vacuous: an in-range store lands where it should and nowhere else.
+                R5900Context ctx{};
+                fillScratchpad(mem);
+                std::vector<uint8_t> expected = copyScratchpad(mem);
+                const uint32_t offset = PS2_SCRATCHPAD_SIZE - width;
+                std::memcpy(expected.data() + offset, pattern, width);
+                runtimeStore(runtime, ctx, width, PS2_SCRATCHPAD_BASE + offset, pattern);
+                t.IsTrue(copyScratchpad(mem) == expected, "last-valid store bytes, width " + std::to_string(width));
+                uint8_t got[16];
+                runtimeLoad(runtime, ctx, width, PS2_SCRATCHPAD_BASE + offset, got);
+                t.IsTrue(std::memcmp(got, pattern, width) == 0, "last-valid load bytes, width " + std::to_string(width));
+            }
+
+            t.IsTrue(std::equal(rdramBefore.begin(), rdramBefore.end(), mem.getRDRAM()),
+                     "scratchpad accesses must not touch RDRAM");
+        });
+
+        tc.Run("misaligned scratchpad access raises the same address error and changes nothing", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+            PS2Memory &mem = runtime.memory();
+            fillScratchpad(mem);
+            const std::vector<uint8_t> before = copyScratchpad(mem);
+            const uint8_t pattern[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+
+            for (const uint32_t width : {2u, 4u, 8u, 16u})
+            {
+                const uint32_t addresses[] = {
+                    PS2_SCRATCHPAD_BASE + 1u,
+                    PS2_SCRATCHPAD_BASE + width / 2u,
+                    PS2_SCRATCHPAD_BASE + PS2_SCRATCHPAD_SIZE - width + 1u,
+                    PS2_SCRATCHPAD_BASE + PS2_SCRATCHPAD_SIZE - 1u,
+                    PS2_SCRATCHPAD_ALIAS_BASE + 1u};
+                for (const uint32_t address : addresses)
+                {
+                    const std::string where = " width " + std::to_string(width) + " address " + std::to_string(address);
+
+                    R5900Context load{};
+                    load.pc = 0x00100000u;
+                    uint8_t got[16];
+                    runtimeLoad(runtime, load, width, address, got);
+                    const uint8_t zero[16] = {};
+                    t.IsTrue(std::memcmp(got, zero, 16) == 0, "misaligned load returns zero:" + where);
+                    t.IsTrue(((load.cop0_cause >> 2) & 0x1Fu) == EXCEPTION_ADDRESS_ERROR_LOAD &&
+                                 load.cop0_epc == 0x00100000u && load.pc != 0x00100000u,
+                             "misaligned load raises AdEL:" + where);
+
+                    R5900Context store{};
+                    store.pc = 0x00100000u;
+                    runtimeStore(runtime, store, width, address, pattern);
+                    t.IsTrue(((store.cop0_cause >> 2) & 0x1Fu) == EXCEPTION_ADDRESS_ERROR_STORE &&
+                                 store.cop0_epc == 0x00100000u && store.pc != 0x00100000u,
+                             "misaligned store raises AdES:" + where);
+                    t.IsTrue(copyScratchpad(mem) == before, "misaligned store writes nothing:" + where);
+                }
+            }
+        });
+
+        tc.Run("a scratchpad Store32 still drains DMAC completions and the other widths do not", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+            PS2Memory &mem = runtime.memory();
+            const uint8_t pattern[16] = {};
+            for (const uint32_t width : {1u, 2u, 4u, 8u, 16u})
+            {
+                mem.consumeCompletedDmacCauses();
+                kickSprDma(mem, 8u);
+                R5900Context ctx{};
+                runtimeStore(runtime, ctx, width, PS2_SCRATCHPAD_BASE + 0x40u, pattern);
+                t.Equals(mem.consumeCompletedDmacCauses().size(), static_cast<size_t>(width == 4u ? 0u : 1u),
+                         "completion left after a store of width " + std::to_string(width));
+            }
+        });
+    });
+
+    // The suite names start with 00 so that these run before any other test leaves a completion queued in a
+    // destroyed PS2Memory; that would keep fix A's process-wide count above zero and hide a missed increment.
+    MiniTest::Case("00FreezeFixDmacQueue", [](TestCase &tc)
+    {
+        tc.Run("queued causes come out once and in order", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            t.IsTrue(mem.consumeCompletedDmacCauses().empty(), "a new queue is empty");
+            kickSprDma(mem, 9u);
+            kickSprDma(mem, 8u);
+            t.IsTrue(mem.consumeCompletedDmacCauses() == std::vector<uint32_t>({9u, 8u}), "order 9, 8");
+            t.IsTrue(mem.consumeCompletedDmacCauses().empty(), "consumed causes do not come back");
+            kickSprDma(mem, 8u);
+            kickSprDma(mem, 9u);
+            t.IsTrue(mem.consumeCompletedDmacCauses() == std::vector<uint32_t>({8u, 9u}), "order 8, 9");
+        });
+
+        tc.Run("initialize drops queued causes and the queue keeps working", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            kickSprDma(mem, 8u);
+            kickSprDma(mem, 9u);
+            t.IsTrue(mem.initialize(), "second initialize should succeed");
+            t.IsTrue(mem.consumeCompletedDmacCauses().empty(), "initialize clears the queue");
+            kickSprDma(mem, 8u);
+            t.IsTrue(mem.consumeCompletedDmacCauses() == std::vector<uint32_t>({8u}), "queue works after initialize");
+        });
+
+        tc.Run("re-initialising one instance keeps the other instance's cause", [](TestCase &t)
+        {
+            PS2Memory first;
+            PS2Memory second;
+            t.IsTrue(first.initialize() && second.initialize(), "PS2Memory initialize should succeed");
+            kickSprDma(first, 8u);
+            kickSprDma(first, 8u);
+            kickSprDma(second, 9u);
+            t.IsTrue(first.initialize(), "re-initialize should succeed");
+            t.IsTrue(first.consumeCompletedDmacCauses().empty(), "first is empty");
+            t.IsTrue(second.consumeCompletedDmacCauses() == std::vector<uint32_t>({9u}), "second keeps its cause");
+            kickSprDma(second, 8u);
+            kickSprDma(first, 9u);
+            t.IsTrue(second.consumeCompletedDmacCauses() == std::vector<uint32_t>({8u}), "second only its own");
+            t.IsTrue(first.consumeCompletedDmacCauses() == std::vector<uint32_t>({9u}), "first only its own");
+        });
+
+        tc.Run("a producer thread against a consumer loop loses nothing", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            constexpr uint32_t kCount = 50000u;
+            std::atomic<bool> done{false};
+            std::thread producer([&]()
+            {
+                for (uint32_t i = 0; i < kCount; ++i)
+                    kickSprDma(mem, (i & 1u) != 0u ? 9u : 8u);
+                done.store(true, std::memory_order_release);
+            });
+            std::vector<uint32_t> got;
+            while (!done.load(std::memory_order_acquire))
+            {
+                for (const uint32_t cause : mem.consumeCompletedDmacCauses())
+                    got.push_back(cause);
+            }
+            producer.join();
+            for (const uint32_t cause : mem.consumeCompletedDmacCauses())
+                got.push_back(cause);
+
+            t.Equals(got.size(), static_cast<size_t>(kCount), "every completion is delivered once");
+            bool ordered = true;
+            for (size_t i = 0; i < got.size(); ++i)
+                ordered = ordered && got[i] == ((i & 1u) != 0u ? 9u : 8u);
+            t.IsTrue(ordered, "completions keep their order");
         });
     });
 }
