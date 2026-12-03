@@ -11,6 +11,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <cstdio>
 #include <cstdlib>
@@ -1960,14 +1961,22 @@ void EeScheduler::processPendingEvents()
             dispatchIrq(false, 9u + timer);
         }
     }
-    std::deque<EeEvent> pending;
+    // Constructed only when something is queued: MSVC's std::deque allocates even when empty, and this pass runs
+    // millions of times in a long game frame.
+    std::optional<std::deque<EeEvent>> pending;
     {
         std::lock_guard lock(m_eventMutex);
-        pending.swap(m_events);
+        if (!m_events.empty())
+        {
+            pending.emplace().swap(m_events);
+        }
     }
-    for (const EeEvent &event : pending)
+    if (pending)
     {
-        processEvent(event);
+        for (const EeEvent &event : *pending)
+        {
+            processEvent(event);
+        }
     }
 
     {
