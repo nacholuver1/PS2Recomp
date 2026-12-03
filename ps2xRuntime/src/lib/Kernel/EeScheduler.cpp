@@ -1951,6 +1951,19 @@ void EeScheduler::applyPendingPreemption()
 void EeScheduler::processPendingEvents()
 {
     assertExecutor();
+    // Early return (Kessen II freeze fix B, docs/freeze-fix-plan.md): with no event posted, no deadline due in guest
+    // cycles and no EE timer interrupt pending, the pass below takes its locks but changes nothing
+    // except the preemption. postEvent and requestStop set m_checkpointPending; updateNextDeadline publishes the
+    // earliest deadline cycle (0 = none).
+    if (!m_checkpointPending.load(std::memory_order_acquire) && m_pendingEeTimerInterrupts == 0u)
+    {
+        const uint64_t nextDeadlineCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
+        if (nextDeadlineCycle == 0u || m_eeCycle < nextDeadlineCycle)
+        {
+            applyPendingPreemption();
+            return;
+        }
+    }
     processDueDeadlines();
     const uint32_t timerInterrupts = m_pendingEeTimerInterrupts;
     m_pendingEeTimerInterrupts = 0u;
