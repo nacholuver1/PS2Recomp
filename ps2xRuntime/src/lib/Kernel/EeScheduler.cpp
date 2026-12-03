@@ -1997,7 +1997,6 @@ void EeScheduler::processDueDeadlines()
         std::chrono::steady_clock::time_point pacingDeadline{};
         {
             std::unique_lock lock(m_eventMutex);
-            const auto now = std::chrono::steady_clock::now();
             for (const ScheduledEvent &item : m_deadlines)
             {
                 if (item.deadlineCycle <= m_eeCycle &&
@@ -2014,7 +2013,8 @@ void EeScheduler::processDueDeadlines()
                 return;
             }
 
-            if (now < pacingDeadline)
+            // Read only once a deadline is due: most passes have none, and the clock read is not free.
+            if (std::chrono::steady_clock::now() < pacingDeadline)
             {
                 const EeIdleScope idle;
                 m_eventCv.wait_until(lock, pacingDeadline, [this]()
