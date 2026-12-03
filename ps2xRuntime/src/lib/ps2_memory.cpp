@@ -24,6 +24,11 @@ void ps2xSetExternalVu0Memory(uint8_t *code, uint8_t *data) noexcept
     s_externalVu0Code = code;
     s_externalVu0Data = data;
 }
+// DMAC completion causes queued in all PS2Memory instances (Kessen II freeze fix A, docs/freeze-fix-plan.md; the
+// idea of checking before locking is from ran-j/PS2Recomp PR #343 by abilliontokens). Zero lets
+// consumeCompletedDmacCauses return without the mutex; nonzero only means "lock and look". Changed only under the
+// owning instance's m_completedDmacMutex, by the number of causes added or removed.
+static std::atomic<uint32_t> s_queuedDmacCauses{0u};
 // Spare DMA chain buffers, reused (Kessen II 2026-11-30 battle profile: each chain send grew a fresh vector by
 // repeated inserts, reallocating and copying, then freed it). Game thread only, except the returned list below.
 namespace
@@ -448,6 +453,7 @@ bool PS2Memory::initialize(size_t ramSize)
     m_vifWriteCount.store(0, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(m_completedDmacMutex);
+        s_queuedDmacCauses.fetch_sub(static_cast<uint32_t>(m_completedDmacCauses.size()), std::memory_order_release);
         m_completedDmacCauses.clear();
     }
     m_codeRegions.clear();
@@ -2688,13 +2694,18 @@ void PS2Memory::queueCompletedDmacCause(uint32_t cause)
 {
     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
     m_completedDmacCauses.push_back(cause);
+    s_queuedDmacCauses.fetch_add(1u, std::memory_order_release);
 }
 
 std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
 {
+    // A push from another thread that this check just misses is taken by the next call.
+    if (s_queuedDmacCauses.load(std::memory_order_acquire) == 0u)
+        return {};
     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
     std::vector<uint32_t> causes;
     causes.swap(m_completedDmacCauses);
+    s_queuedDmacCauses.fetch_sub(static_cast<uint32_t>(causes.size()), std::memory_order_release);
     return causes;
 }
 
