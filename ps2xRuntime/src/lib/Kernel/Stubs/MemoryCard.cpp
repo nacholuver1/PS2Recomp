@@ -1,6 +1,13 @@
 #include "Common.h"
 #include "MemoryCard.h"
 
+#include <thread>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace ps2_stubs
 {
     namespace
@@ -74,7 +81,93 @@ namespace ps2_stubs
             FILE *file = nullptr;
             int32_t port = 0;
             std::filesystem::path hostPath;
+            // An existing file opened for writing: `file` is a work copy that replaces hostPath on close (or flush), so a
+            // crash in the middle of a save leaves the previous save whole.
+            std::filesystem::path tempPath;
         };
+
+        constexpr const char *kMcTempMark = ".mcwrite";
+
+        bool isMcTempName(const std::filesystem::path &path)
+        {
+            return path.extension().string().rfind(kMcTempMark, 0) == 0;
+        }
+
+        bool syncMcFile(FILE *file)
+        {
+            if (std::fflush(file) != 0)
+            {
+                return false;
+            }
+#ifdef _WIN32
+            return _commit(_fileno(file)) == 0;
+#else
+            return fsync(fileno(file)) == 0;
+#endif
+        }
+
+        bool replaceMcFile(const std::filesystem::path &from, const std::filesystem::path &to)
+        {
+            std::error_code ec;
+            for (int attempt = 0; attempt < 10; ++attempt) // a virus scanner can hold the target for a moment
+            {
+                std::filesystem::rename(from, to, ec);
+                if (!ec)
+                {
+                    return true;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            return false;
+        }
+
+        // Put a finished work copy in place. Normally an atomic rename. If another handle holds the target open (Windows
+        // refuses the rename), write over it as the old in-place code did; the caller keeps `from` if even that fails.
+        bool publishMcFile(const std::filesystem::path &from, const std::filesystem::path &to)
+        {
+            if (replaceMcFile(from, to))
+            {
+                return true;
+            }
+            std::error_code ec;
+            std::filesystem::copy_file(from, to, std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec)
+            {
+                std::cerr << "[mc] could not write the save; the new data is kept in " << from.string() << std::endl;
+                return false;
+            }
+            std::filesystem::remove(from, ec);
+            return true;
+        }
+
+        // Close a handle; commit = the game closed it, so its work copy becomes the file. Otherwise the copy is dropped.
+        bool closeMcOpenFile(McOpenFile &open, bool commit)
+        {
+            bool ok = true;
+            if (open.file)
+            {
+                if (commit && !open.tempPath.empty())
+                {
+                    ok = !std::ferror(open.file) && syncMcFile(open.file);
+                }
+                ok = (std::fclose(open.file) == 0) && ok;
+                open.file = nullptr;
+            }
+            if (!open.tempPath.empty())
+            {
+                if (commit)
+                {
+                    ok = ok && publishMcFile(open.tempPath, open.hostPath); // on any failure the copy stays for recovery
+                }
+                else
+                {
+                    std::error_code ec;
+                    std::filesystem::remove(open.tempPath, ec);
+                }
+                open.tempPath.clear();
+            }
+            return ok;
+        }
 
         struct McPortState
         {
@@ -371,11 +464,7 @@ namespace ps2_stubs
         {
             for (auto &[fd, openFile] : g_mcFiles)
             {
-                if (openFile.file)
-                {
-                    std::fclose(openFile.file);
-                    openFile.file = nullptr;
-                }
+                closeMcOpenFile(openFile, false);
             }
             g_mcFiles.clear();
         }
@@ -386,10 +475,7 @@ namespace ps2_stubs
             {
                 if (it->second.port == port)
                 {
-                    if (it->second.file)
-                    {
-                        std::fclose(it->second.file);
-                    }
+                    closeMcOpenFile(it->second, false);
                     it = g_mcFiles.erase(it);
                 }
                 else
@@ -570,7 +656,7 @@ namespace ps2_stubs
             auto it = g_mcFiles.find(fd);
             if (it != g_mcFiles.end())
             {
-                if (!it->second.file || std::fclose(it->second.file) == 0)
+                if (closeMcOpenFile(it->second, true))
                 {
                     result = kMcResultSucceed;
                 }
@@ -606,12 +692,24 @@ namespace ps2_stubs
                         std::error_code ec;
                         if (std::filesystem::exists(hostPath, ec) && !ec)
                         {
+                            // Work copies a crash left behind must not make a save folder look non-empty.
+                            if (std::filesystem::is_directory(hostPath, ec))
+                            {
+                                std::error_code scan;
+                                for (const auto &entry : std::filesystem::directory_iterator(hostPath, scan))
+                                {
+                                    if (isMcTempName(entry.path()))
+                                    {
+                                        std::filesystem::remove(entry.path(), scan);
+                                    }
+                                }
+                            }
                             if (std::filesystem::is_directory(hostPath, ec) &&
                                 !std::filesystem::is_empty(hostPath, ec))
                             {
                                 result = kMcResultNotEmpty;
                             }
-                            else if (std::filesystem::remove(hostPath, ec) && !ec)
+                            else if (std::cout << "[mc:delete] " << guestPath << std::endl, std::filesystem::remove(hostPath, ec) && !ec)
                             {
                                 result = kMcResultSucceed;
                             }
@@ -657,7 +755,25 @@ namespace ps2_stubs
             auto it = g_mcFiles.find(fd);
             if (it != g_mcFiles.end() && it->second.file)
             {
-                result = (std::fflush(it->second.file) == 0) ? kMcResultSucceed : kMcResultDeniedPermit;
+                McOpenFile &open = it->second;
+                // Only a work copy is synced to disk: _commit fails on a read-only handle.
+                bool ok = open.tempPath.empty() ? std::fflush(open.file) == 0 : syncMcFile(open.file) && !std::ferror(open.file);
+                if (ok && !open.tempPath.empty())
+                {
+                    // The game asked for the data to be on the card now: publish a copy, keep writing to the work copy.
+                    std::filesystem::path copy = open.tempPath;
+                    copy += "f";
+                    std::error_code ec;
+                    std::filesystem::copy_file(open.tempPath, copy, std::filesystem::copy_options::overwrite_existing, ec);
+                    FILE *synced = ec ? nullptr : std::fopen(copy.string().c_str(), "r+b");
+                    ok = synced && syncMcFile(synced);
+                    if (synced)
+                    {
+                        std::fclose(synced);
+                    }
+                    ok = ok && publishMcFile(copy, open.hostPath);
+                }
+                result = ok ? kMcResultSucceed : kMcResultDeniedPermit;
             }
             setMcCommandResultLocked(kMcCmdFlush, result);
         }
@@ -787,7 +903,10 @@ namespace ps2_stubs
                             {
                                 break;
                             }
-                            dirEntries.push_back(entry);
+                            if (!isMcTempName(entry.path()))
+                            {
+                                dirEntries.push_back(entry);
+                            }
                         }
 
                         std::sort(dirEntries.begin(), dirEntries.end(),
@@ -1022,9 +1141,27 @@ namespace ps2_stubs
                     }
                     else
                     {
-                        FILE *file = openMcHostFile(hostPath, flags);
+                        std::filesystem::path tempPath;
+                        if (exists && (flags & PS2_FIO_O_WRONLY) != 0u)
+                        {
+                            static uint32_t serial = 0;
+                            do // never reuse the name of a copy an earlier run kept for recovery
+                            {
+                                tempPath = hostPath;
+                                tempPath += kMcTempMark + std::to_string(++serial);
+                            } while (std::filesystem::exists(tempPath, ec));
+                            std::filesystem::copy_file(hostPath, tempPath, std::filesystem::copy_options::overwrite_existing, ec);
+                        }
+                        FILE *file = (!tempPath.empty() && ec) ? nullptr : openMcHostFile(tempPath.empty() ? hostPath : tempPath, flags);
+                        std::cout << "[mc:open] " << guestPath << " flags=0x" << std::hex << flags << std::dec
+                                  << " existed=" << exists << std::endl;
                         if (!file)
                         {
+                            if (!tempPath.empty())
+                            {
+                                std::error_code removeEc;
+                                std::filesystem::remove(tempPath, removeEc);
+                            }
                             result = exists ? kMcResultDeniedPermit : kMcResultNoEntry;
                         }
                         else
@@ -1033,6 +1170,11 @@ namespace ps2_stubs
                             if (result < 0)
                             {
                                 std::fclose(file);
+                                std::filesystem::remove(tempPath, ec);
+                            }
+                            else
+                            {
+                                g_mcFiles[result].tempPath = tempPath;
                             }
                         }
                     }

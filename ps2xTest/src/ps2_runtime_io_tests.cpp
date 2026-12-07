@@ -559,6 +559,91 @@ void register_ps2_runtime_io_tests()
             t.IsTrue(std::filesystem::exists(hostPath), "sceMcOpen/sceMcWrite should create the host file under mcRoot");
         });
 
+        tc.Run("sceMc overwriting a save keeps the old file until close", [](TestCase &t)
+        {
+            TestContext test;
+
+            const uint32_t fileAddr = GUEST_STRING_AREA_START + 0x500;
+            const uint32_t bufAddr = GUEST_BUFFER_AREA_START + 0x300;
+            writeGuestString(test.rdram.data(), fileAddr, "/save.bin");
+            const std::filesystem::path hostPath = test.paths.mcRoot / "save.bin";
+            std::filesystem::create_directories(test.paths.mcRoot);
+            { std::ofstream(hostPath, std::ios::binary) << "OLDSAVE!"; }
+            const auto contents = [&]()
+            {
+                std::ifstream in(hostPath, std::ios::binary);
+                return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            };
+
+            int32_t cmd = 0;
+            const auto openAndWrite = [&](const char *text)
+            {
+                clearContext(test.ctx);
+                setRegU32(test.ctx, 4, 0u);
+                setRegU32(test.ctx, 5, 0u);
+                setRegU32(test.ctx, 6, fileAddr);
+                setRegU32(test.ctx, 7, PS2_FIO_O_WRONLY);
+                ps2_stubs::sceMcOpen(test.rdram.data(), &test.ctx, nullptr);
+                const int32_t fd = syncMc(test.rdram, &cmd);
+                std::memcpy(test.rdram.data() + bufAddr, text, 3);
+                clearContext(test.ctx);
+                setRegU32(test.ctx, 4, static_cast<uint32_t>(fd));
+                setRegU32(test.ctx, 5, bufAddr);
+                setRegU32(test.ctx, 6, 3u);
+                ps2_stubs::sceMcWrite(test.rdram.data(), &test.ctx, nullptr);
+                syncMc(test.rdram, &cmd);
+                return fd;
+            };
+
+            int32_t fd = openAndWrite("NEW");
+            t.Equals(contents(), std::string("OLDSAVE!"), "the save must be untouched while the file is open");
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, static_cast<uint32_t>(fd));
+            ps2_stubs::sceMcClose(test.rdram.data(), &test.ctx, nullptr);
+            t.Equals(syncMc(test.rdram, &cmd), 0, "close should succeed");
+            t.Equals(contents(), std::string("NEWSAVE!"), "close should replace the save, keeping the unwritten tail");
+
+            // A reader holds the file while a writer closes, and the reader may flush.
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, 0u);
+            setRegU32(test.ctx, 5, 0u);
+            setRegU32(test.ctx, 6, fileAddr);
+            setRegU32(test.ctx, 7, PS2_FIO_O_RDONLY);
+            ps2_stubs::sceMcOpen(test.rdram.data(), &test.ctx, nullptr);
+            const int32_t reader = syncMc(test.rdram, &cmd);
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, static_cast<uint32_t>(reader));
+            ps2_stubs::sceMcFlush(test.rdram.data(), &test.ctx, nullptr);
+            t.Equals(syncMc(test.rdram, &cmd), 0, "flush on a read-only handle should succeed");
+            fd = openAndWrite("TWO");
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, static_cast<uint32_t>(fd));
+            ps2_stubs::sceMcFlush(test.rdram.data(), &test.ctx, nullptr);
+            t.Equals(syncMc(test.rdram, &cmd), 0, "flush with a reader open should succeed");
+            t.Equals(contents(), std::string("TWOSAVE!"), "flush should publish the data");
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, static_cast<uint32_t>(fd));
+            ps2_stubs::sceMcClose(test.rdram.data(), &test.ctx, nullptr);
+            t.Equals(syncMc(test.rdram, &cmd), 0, "close with a reader open should succeed");
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, static_cast<uint32_t>(reader));
+            ps2_stubs::sceMcClose(test.rdram.data(), &test.ctx, nullptr);
+            syncMc(test.rdram, &cmd);
+            { std::ofstream(hostPath, std::ios::binary) << "NEWSAVE!"; }
+
+            openAndWrite("BAD");
+            clearContext(test.ctx);
+            ps2_stubs::sceMcEnd(test.rdram.data(), &test.ctx, nullptr); // never closed: as after a crash
+            t.Equals(contents(), std::string("NEWSAVE!"), "an unclosed write must not change the save");
+            size_t files = 0;
+            for (const auto &entry : std::filesystem::directory_iterator(test.paths.mcRoot))
+            {
+                (void)entry;
+                ++files;
+            }
+            t.Equals(files, static_cast<size_t>(1), "no work copy should be left behind");
+        });
+
         tc.Run("sceMcGetDir includes dot entries and file metadata", [](TestCase &t)
         {
             TestContext test;
