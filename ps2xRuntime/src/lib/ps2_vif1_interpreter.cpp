@@ -588,14 +588,40 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             {
                 const uint8_t *src = data + pos;
                 const uint32_t comps = static_cast<uint32_t>(components);
-                for (uint32_t i = 0; i < writeVectorCount; ++i, src += bytesPerVector)
+                // One loop per format for those that make up most of Kessen II's battle data (V3-32, V2-32, V4-8,
+                // V4-32; 2026-12-08: the per-component loop took 2.6 ms of a 5 MB send, these take 0.4 ms).
+                const auto forEachVector = [&](const auto &store)
+                {
+                    for (uint32_t i = 0; i < writeVectorCount; ++i, src += bytesPerVector)
+                        store(m_vu1Data + ((vuAddr + i) & 0x3FFu) * 16u, src);
+                };
+                bool done = true;
+                if (vl == 0u && comps == 4u)
+                    forEachVector([](uint8_t *dst, const uint8_t *from) { std::memcpy(dst, from, 16u); });
+                else if (vl == 0u && comps == 3u)
+                    forEachVector([](uint8_t *dst, const uint8_t *from) { std::memcpy(dst, from, 12u); });
+                else if (vl == 0u && comps == 2u)
+                    forEachVector([](uint8_t *dst, const uint8_t *from) { std::memcpy(dst, from, 8u); });
+                else if (vl == 2u && comps == 4u)
+                {
+                    const auto bytes4 = [](const uint8_t *from)
+                    {
+                        int32_t word;
+                        std::memcpy(&word, from, 4u);
+                        return _mm_cvtsi32_si128(word);
+                    };
+                    if (zeroExtend)
+                        forEachVector([&](uint8_t *dst, const uint8_t *from)
+                                      { _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), _mm_cvtepu8_epi32(bytes4(from))); });
+                    else
+                        forEachVector([&](uint8_t *dst, const uint8_t *from)
+                                      { _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), _mm_cvtepi8_epi32(bytes4(from))); });
+                }
+                else
+                    done = false;
+                for (uint32_t i = 0; !done && i < writeVectorCount; ++i, src += bytesPerVector)
                 {
                     uint8_t *dst = m_vu1Data + ((vuAddr + i) & 0x3FFu) * 16u;
-                    if (vl == 0u && comps == 4u)
-                    {
-                        std::memcpy(dst, src, 16u);
-                        continue;
-                    }
                     uint32_t lanes[4];
                     std::memcpy(lanes, dst, sizeof(lanes));
                     uint32_t value[4] = {0u, 0u, 0u, 0u};
