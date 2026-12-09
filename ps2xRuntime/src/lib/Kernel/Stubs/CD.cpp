@@ -666,8 +666,9 @@ namespace ps2_stubs
         const uint32_t iopBuffer = getRegU32(ctx, 6);
         constexpr uint32_t kIopRamSize = 2u * 1024u * 1024u;
         std::vector<uint8_t> data(static_cast<size_t>(sectors) * kCdSectorSize);
+        // Bound for IOP memory: a host disc patch treats it like an IOP module's own read.
         const bool ok = runtime && sectors != 0u && sectors <= kIopRamSize / kCdSectorSize &&
-                        readCdSectors(lbn, sectors, data.data(), data.size()) &&
+                        readCdSectors(lbn, sectors, data.data(), data.size(), true) &&
                         runtime->writeIopMemory(iopBuffer, data.data(), data.size());
         if (!ok)
         {

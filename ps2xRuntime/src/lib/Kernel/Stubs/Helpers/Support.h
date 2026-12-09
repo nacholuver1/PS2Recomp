@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <cctype>
 
+#include "ps2x/iop/iop_host_disc.h"
+
 namespace
 {
     constexpr uint32_t kCdSectorSize = 2048;
@@ -581,7 +583,7 @@ namespace
         return true;
     }
 
-    bool readCdSectors(uint32_t lbn, uint32_t sectors, uint8_t *dst, size_t byteCount)
+    bool readCdSectors(uint32_t lbn, uint32_t sectors, uint8_t *dst, size_t byteCount, bool forIop = false)
     {
         for (const auto &[key, entry] : g_cdFilesByKey)
         {
@@ -593,7 +595,11 @@ namespace
 
             const uint64_t relativeLbn = static_cast<uint64_t>(lbn - entry.baseLbn);
             const uint64_t offset = entry.hostOffsetBytes + relativeLbn * kCdSectorSize;
-            return readHostRange(entry.hostPath, offset, dst, byteCount);
+            const bool fileRead = readHostRange(entry.hostPath, offset, dst, byteCount);
+            // A file inside the disc image is patched by its real sector there.
+            if (fileRead && entry.hostPath == getCdImagePath())
+                ps2x::iop::applyHostDiscPatch(static_cast<uint32_t>(offset / kCdSectorSize), dst, byteCount, forIop);
+            return fileRead;
         }
 
         const std::filesystem::path cdImage = getCdImagePath();
@@ -612,7 +618,10 @@ namespace
             }
 
             const uint64_t offset = static_cast<uint64_t>(lbn) * kCdSectorSize;
-            return readHostRange(cdImage, offset, dst, byteCount);
+            const bool read = readHostRange(cdImage, offset, dst, byteCount);
+            if (read)
+                ps2x::iop::applyHostDiscPatch(lbn, dst, byteCount, forIop);
+            return read;
         }
 
         std::cerr << "sceCdRead unresolved LBN 0x" << std::hex << lbn

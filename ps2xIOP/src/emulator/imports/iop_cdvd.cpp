@@ -4,6 +4,7 @@
 #include "../core/iop_kernel.h"
 #include "../core/iop_memory.h"
 #include "ps2x/iop/iop_host.h"
+#include "ps2x/iop/iop_host_disc.h"
 #include "ps2x/iop/ps2_path.h"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstring>
 #include <filesystem>
@@ -20,6 +22,22 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+namespace ps2x::iop
+{
+    namespace
+    {
+        std::atomic<HostDiscPatch> g_hostDiscPatch{nullptr};
+    }
+
+    void setHostDiscPatch(HostDiscPatch patch) { g_hostDiscPatch.store(patch, std::memory_order_release); }
+
+    void applyHostDiscPatch(uint32_t lsn, uint8_t *data, size_t bytes, bool fromIop)
+    {
+        if (const HostDiscPatch patch = g_hostDiscPatch.load(std::memory_order_acquire))
+            patch(lsn, data, bytes, fromIop);
+    }
+}
 
 namespace ps2x::iop::detail
 {
@@ -735,6 +753,8 @@ namespace ps2x::iop::detail
                                              bytesRead) &&
                            bytesRead == byteCount;
                 }
+                if (read) // only bytes from the image itself: the sector numbers below are the image's
+                    applyHostDiscPatch(lsn, bytes.data(), bytes.size(), true);
             }
 
             if (!read && buildVirtualIso())
