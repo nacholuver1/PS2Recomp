@@ -44,6 +44,83 @@ namespace
     constexpr size_t kMaxReturnedChainCapacity = size_t{16} << 20;
     constexpr size_t kMinReturnedChainCapacity = size_t{64} << 10; // not the 16-byte VIF1_FIFO pieces
 
+    // VIF1 pool for the hook path (Kessen II 2026-12-08 special-attack profile: 14.8 ms a frame copying 9-13 MB chains
+    // that regrew, because a spare of at most 8 MB was handed out before the big buffers the host had returned). The
+    // returned list is kept for VIF1 alone, the largest buffer goes out first, and each chain reserves the largest size
+    // seen when it reuses a buffer. PS2X_CHAIN_POOL=0 gives the old behaviour.
+    constexpr size_t kMaxVif1ChainCapacity = size_t{32} << 20;
+    size_t s_vif1ChainHighWater = 0u; // game thread only
+    std::atomic<uint32_t> s_chainReturnDrops{0u};
+
+    bool vif1ChainPoolOn()
+    {
+        static const bool on = []
+        {
+            const char *v = std::getenv("PS2X_CHAIN_POOL");
+            return v == nullptr || v[0] != '0';
+        }();
+        return on;
+    }
+
+    // need == 0 (a chain, size not yet known): the largest. Otherwise the smallest that holds need bytes and is at most 4 x need, or none, so
+    // a small plain send does not carry a big chain buffer away.
+    std::vector<uint8_t> takeVif1ChainBuffer(size_t need = 0u)
+    {
+        std::vector<uint8_t> buf;
+        if (need != 0u && need < kMinReturnedChainCapacity)
+            return buf; // too small to be worth a pooled buffer
+        {
+            std::lock_guard<std::mutex> lock(s_returnedChainMutex);
+            auto it = s_returnedChainBuffers.end();
+            for (auto c = s_returnedChainBuffers.begin(); c != s_returnedChainBuffers.end(); ++c)
+            {
+                if (c->capacity() < need || (need != 0u && c->capacity() > need * 4u))
+                    continue;
+                if (it == s_returnedChainBuffers.end() ||
+                    (need == 0u ? c->capacity() > it->capacity() : c->capacity() < it->capacity()))
+                    it = c;
+            }
+            if (it != s_returnedChainBuffers.end())
+            {
+                buf = std::move(*it);
+                s_returnedChainBuffers.erase(it);
+            }
+        }
+        buf.clear();
+        return buf;
+    }
+
+    // [perf:chain], with PS2X_PERF_LOG: one line per 300 VIF1 chain sends. Game thread only.
+    // fresh: no buffer to reuse; reserved: enlarged before filling; grew: regrown while filling (the cost).
+    void countVif1Chain(size_t capBefore, size_t capReserved, size_t capAfter, size_t size, uint32_t otherChains)
+    {
+        static const bool on = std::getenv("PS2X_PERF_LOG") != nullptr;
+        if (!on)
+            return;
+        static uint32_t sends = 0u, fresh = 0u, reserved = 0u, grew = 0u, lastOther = 0u, lastFreed = 0u;
+        static size_t maxSize = 0u, minCapBefore = ~size_t{0};
+        ++sends;
+        fresh += capBefore == 0u;
+        reserved += capReserved > capBefore;
+        grew += capAfter > capReserved;
+        maxSize = (std::max)(maxSize, size);
+        if (size >= (size_t{4} << 20))
+            minCapBefore = (std::min)(minCapBefore, capBefore);
+        if (sends < 300u)
+            return;
+        const uint32_t freed = s_chainReturnDrops.load();
+        std::cerr << "[perf:chain] pool=" << vif1ChainPoolOn() << " vif1_sends=" << sends << " fresh=" << fresh
+                  << " reserved=" << reserved << " grew=" << grew << " max_kb=" << (maxSize >> 10)
+                  << " min_cap_before_kb_of_4MB_sends=" << (minCapBefore == ~size_t{0} ? std::string("-") : std::to_string(minCapBefore >> 10))
+                  << " other_chains=+" << (otherChains - lastOther) << " return_freed=+" << (freed - lastFreed)
+                  << std::endl;
+        lastOther = otherChains;
+        lastFreed = freed;
+        sends = fresh = reserved = grew = 0u;
+        maxSize = 0u;
+        minCapBefore = ~size_t{0};
+    }
+
     std::vector<uint8_t> takeChainBuffer()
     {
         std::vector<uint8_t> buf;
@@ -80,13 +157,26 @@ namespace
 void ps2xRecycleChainBuffer(std::vector<uint8_t> &&buf) noexcept
 {
     const size_t cap = buf.capacity();
-    if (cap < kMinReturnedChainCapacity || cap > kMaxReturnedChainCapacity)
+    const bool pool = vif1ChainPoolOn();
+    if (cap < kMinReturnedChainCapacity)
         return;
+    if (cap > (pool ? kMaxVif1ChainCapacity : kMaxReturnedChainCapacity))
+    {
+        ++s_chainReturnDrops;
+        return;
+    }
     try
     {
         std::lock_guard<std::mutex> lock(s_returnedChainMutex);
         if (s_returnedChainBuffers.size() >= kMaxReturnedChainBuffers)
+        {
+            ++s_chainReturnDrops;
+            const auto it = std::min_element(s_returnedChainBuffers.begin(), s_returnedChainBuffers.end(),
+                                             [](const auto &a, const auto &b) { return a.capacity() < b.capacity(); });
+            if (pool && it->capacity() < cap)
+                it->swap(buf); // keep the larger one; the smaller is freed with buf
             return;
+        }
         s_returnedChainBuffers.push_back(std::move(buf));
     }
     catch (...)
@@ -1679,7 +1769,22 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     // Only a guard against tag loops: a long frame needs far more than a few
                     // thousand tags (a battle scene's display list runs to tens of thousands).
                     const int kMaxChainTags = 1 << 20;
-                    std::vector<uint8_t> chainBuf = takeChainBuffer();
+                    const bool vif1Hook = channelBase == 0x10009000u && s_vif1StreamHook != nullptr;
+                    static uint32_t s_otherChains = 0u;
+                    s_otherChains += !vif1Hook;
+                    std::vector<uint8_t> chainBuf;
+                    if (vif1Hook && vif1ChainPoolOn())
+                    {
+                        chainBuf = takeVif1ChainBuffer();
+                    }
+                    else if (s_vif1StreamHook == nullptr || !vif1ChainPoolOn() || !s_spareChainBuffers.empty())
+                    {
+                        chainBuf = takeChainBuffer(); // with the pool on, other channels leave the returned list alone
+                    }
+                    const size_t capBefore = chainBuf.capacity();
+                    if (vif1Hook && vif1ChainPoolOn() && capBefore != 0u && s_vif1ChainHighWater != 0u)
+                        chainBuf.reserve((std::min)(s_vif1ChainHighWater + s_vif1ChainHighWater / 4u, kMaxVif1ChainCapacity));
+                    const size_t capReserved = chainBuf.capacity();
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
@@ -1895,6 +2000,12 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     chcr = (chcr & ~(0x3u << 4)) | ((asp & 0x3u) << 4);
                     chcr = (chcr & 0x0000FFFFu) | (lastTagUpper << 16);
                     m_ioRegisters[channelBase + 0x00] = chcr;
+
+                    if (vif1Hook && !chainBuf.empty())
+                    {
+                        s_vif1ChainHighWater = (std::max)(s_vif1ChainHighWater, chainBuf.size());
+                        countVif1Chain(capBefore, capReserved, chainBuf.capacity(), chainBuf.size(), s_otherChains);
+                    }
 
                     if (!chainBuf.empty())
                     {
@@ -2568,7 +2679,7 @@ void PS2Memory::processPendingTransfers()
                 uint32_t bytesLeft = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
                 const uint8_t *base = p.fromScratchpad ? m_scratchpad : m_rdram;
                 const uint32_t limit = p.fromScratchpad ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
-                bytes = takeChainBuffer();
+                bytes = vif1ChainPoolOn() ? takeVif1ChainBuffer(bytesLeft) : takeChainBuffer();
                 bytes.reserve(bytesLeft);
                 while (bytesLeft > 0)
                 {
