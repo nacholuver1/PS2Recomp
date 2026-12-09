@@ -44,6 +44,20 @@ static std::atomic<uint64_t> g_eeIdleNs{0};
 // split: a work measure per frame, read from the game thread itself). One writer, so a relaxed load+store.
 static std::atomic<uint64_t> g_eeExecCycles{0u};
 uint64_t ps2xEeExecutedCycles() noexcept { return g_eeExecCycles.load(std::memory_order_relaxed); }
+// Diagnostics (Kessen II 2026-12-09): checkpoints charged per guest call dispatch (8 cycles) and per other checkpoint
+// (backward branches, 32). Plain load+store like g_eeExecCycles; read at frame boundaries by app/frame_stats.cpp.
+static std::atomic<uint64_t> g_eeDispatchCheckpoints{0u};
+static std::atomic<uint64_t> g_eeOtherCheckpoints{0u};
+void ps2xEeCheckpointCounts(uint64_t &dispatches, uint64_t &others) noexcept
+{
+    dispatches = g_eeDispatchCheckpoints.load(std::memory_order_relaxed);
+    others = g_eeOtherCheckpoints.load(std::memory_order_relaxed);
+}
+
+// Picture-queue P0 (Kessen II 2026-12-09): nominal host deadline (steady_clock ns) of the VBlank just fired; the app subtracts the clock at present,
+// set only when PS2X_RUN_AHEAD_MS > 0; read by app/gs_pcsx2.cpp at each present. INT64_MIN = unset.
+static std::atomic<int64_t> g_lastVblankDeadlineNs{INT64_MIN};
+int64_t ps2xLastVblankDeadlineNs() noexcept { return g_lastVblankDeadlineNs.load(std::memory_order_relaxed); }
 
 void ps2xEeSchedPerfCounters(uint64_t out[3]) noexcept
 {
@@ -101,6 +115,32 @@ namespace
             return parsed <= 0 ? 0u : static_cast<uint32_t>(std::min<long>(parsed, 60));
         }();
         return periods;
+    }
+
+    // Run-ahead prototype (Kessen II 2026-12-09, diagnostics only): PS2X_RUN_AHEAD_MS=N lets the guest run N ms ahead of
+    // the host clock (events fire at hostDeadline - N). Default 0 = unchanged behaviour. Presentation is NOT delayed here:
+    // this only measures how the lead builds, drains in a long frame and refills ([runahead] lines, PS2X_PERF_LOG).
+    std::chrono::nanoseconds runAheadLead()
+    {
+        static const std::chrono::nanoseconds lead = []
+        {
+            const char *value = std::getenv("PS2X_RUN_AHEAD_MS");
+            if (value == nullptr || *value == 0)
+                return std::chrono::nanoseconds(0);
+            const long parsed = std::strtol(value, nullptr, 10);
+            return std::chrono::nanoseconds(std::chrono::milliseconds(std::clamp<long>(parsed, 0, 2000)));
+        }();
+        return lead;
+    }
+
+    // The lead shifts only the VBlank timeline. Alarms and other events keep their own host deadline, or they would
+    // expire N ms early.
+    std::chrono::steady_clock::time_point effectiveHostDeadline(EeEventType type,
+                                                                std::chrono::steady_clock::time_point deadline)
+    {
+        if (type == EeEventType::VBlankStart || type == EeEventType::VBlankEnd)
+            return deadline - runAheadLead();
+        return deadline;
     }
 
     bool eeSchedPerfEnabled()
@@ -481,6 +521,12 @@ void EeScheduler::postEvent(EeEvent event)
 
 bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
 {
+    // Hot path: count only when something reads the counts (the PS2X_PERF_LOG hitch lines).
+    if (eeSchedPerfEnabled())
+    {
+        auto &count = cycles == kGuestDispatchCycles ? g_eeDispatchCheckpoints : g_eeOtherCheckpoints;
+        count.store(count.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+    }
     advanceGuestCycles(cycles);
     if (m_iopPendingEeCycles >= kIopBatchEeCycles)
     {
@@ -2014,9 +2060,9 @@ void EeScheduler::processDueDeadlines()
             {
                 if (item.deadlineCycle <= m_eeCycle &&
                     (pacingDeadline == std::chrono::steady_clock::time_point{} ||
-                     item.hostDeadline < pacingDeadline))
+                     effectiveHostDeadline(item.event.type, item.hostDeadline) < pacingDeadline))
                 {
-                    pacingDeadline = item.hostDeadline;
+                    pacingDeadline = effectiveHostDeadline(item.event.type, item.hostDeadline);
                 }
             }
 
@@ -2044,7 +2090,7 @@ void EeScheduler::processDueDeadlines()
             auto firstFuture = std::partition(m_deadlines.begin(), m_deadlines.end(),
                                               [this, pacedNow](const ScheduledEvent &item)
                                               { return item.deadlineCycle <= m_eeCycle &&
-                                                       item.hostDeadline <= pacedNow; });
+                                                       effectiveHostDeadline(item.event.type, item.hostDeadline) <= pacedNow; });
             due.insert(due.end(),
                        std::make_move_iterator(m_deadlines.begin()),
                        std::make_move_iterator(firstFuture));
@@ -2082,9 +2128,38 @@ void EeScheduler::processDueDeadlines()
                 // backlog of past deadlines that fire back-to-back once the load drops, running
                 // the game faster than real time until the debt is repaid.
                 const auto now = std::chrono::steady_clock::now();
-                const auto late = now - scheduled.hostDeadline;
+                const auto runAhead = runAheadLead();
+                const auto late = now - (scheduled.hostDeadline - runAhead);
                 bool dropped = false;
-                const auto hostBase = ps2xVBlankHostBase(scheduled.hostDeadline, now, vblankBacklogPeriods(), &dropped);
+                // With a lead the nominal chain is kept and the late test is against the shifted deadline; the backlog
+                // allowance grows by the lead so a hitch shorter than the lead does not re-anchor (drop) guest time.
+                const uint32_t backlog = vblankBacklogPeriods() +
+                                         static_cast<uint32_t>((runAhead.count() + 16666999) / 16667000); // rounded up: never below the lead
+                const auto hostBase = ps2xVBlankHostBase(scheduled.hostDeadline - runAhead, now, backlog, &dropped) + runAhead;
+                if (runAhead.count() > 0)
+                    g_lastVblankDeadlineNs.store(scheduled.hostDeadline.time_since_epoch().count(), std::memory_order_relaxed);
+                if (runAhead.count() > 0 && eeSchedPerfEnabled())
+                {
+                    // lead = how far the nominal (presentation) time of this VBlank is still ahead of the host clock.
+                    static double s_minLead = 1e9, s_sumLead = 0;
+                    static uint32_t s_n = 0, s_neg = 0, s_reanchor = 0;
+                    const double leadMs = std::chrono::duration<double, std::milli>(scheduled.hostDeadline - now).count();
+                    s_minLead = std::min(s_minLead, leadMs);
+                    s_sumLead += leadMs;
+                    ++s_n;
+                    if (leadMs < 0)
+                        ++s_neg;
+                    if (dropped)
+                        ++s_reanchor;
+                    if (s_n >= 300)
+                    {
+                        std::fprintf(stderr, "[runahead] L=%lldms vblanks=%u lead_ms min=%.1f avg=%.1f underruns(lead<0)=%u reanchors=%u\n",
+                                     static_cast<long long>(runAhead.count() / 1000000), s_n, s_minLead, s_sumLead / s_n, s_neg, s_reanchor);
+                        s_minLead = 1e9;
+                        s_sumLead = 0;
+                        s_n = s_neg = s_reanchor = 0;
+                    }
+                }
                 if (eeSchedPerfEnabled())
                 {
                     if (dropped)
@@ -2282,7 +2357,7 @@ void EeScheduler::waitForEvent()
                                                return left.sequence < right.sequence;
                                            });
         deadlineCycle = next->deadlineCycle;
-        hostDeadline = next->hostDeadline;
+        hostDeadline = effectiveHostDeadline(next->event.type, next->hostDeadline);
     }
     if (hasTimerDeadline)
     {
@@ -2345,7 +2420,8 @@ void EeScheduler::updateNextDeadline()
                                          }
                                          return left.sequence < right.sequence;
                                      });
-    m_nextDeadlineHostTicks.store(it->hostDeadline.time_since_epoch().count(), std::memory_order_release);
+    m_nextDeadlineHostTicks.store(effectiveHostDeadline(it->event.type, it->hostDeadline).time_since_epoch().count(),
+                                  std::memory_order_release);
     m_nextDeadlineCycle.store(it->deadlineCycle, std::memory_order_release);
 }
 
