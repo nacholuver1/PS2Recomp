@@ -40,6 +40,8 @@ size_t Spu2FrameRing::push(const int16_t *samples, size_t frames)
         i += run;
     }
     m_writeIndex.store((write + count) % m_capacity, std::memory_order_release);
+    if (count < frames) // ring full: the rejected frames are lost audio, count them with the other drops
+        m_latencyDroppedFrames.fetch_add(frames - count, std::memory_order_relaxed);
     return count;
 }
 
@@ -122,6 +124,47 @@ namespace
     constexpr size_t kTargetLatencyFrames = kSpu2SampleRate / 10u;
     constexpr size_t kMaxLatencyFrames = kSpu2SampleRate / 5u;
 
+    // Run-ahead prototype (Kessen II 2026-12-09): with PS2X_RUN_AHEAD_MS=N the guest (and so the SPU2 output) runs N ms ahead of
+    // the host clock, so the ring must hold N ms more or it would drop/speed up the surplus. 0 = unchanged.
+    size_t runAheadAudioFrames()
+    {
+        static const size_t frames = []
+        {
+            const char *value = std::getenv("PS2X_RUN_AHEAD_MS");
+            if (value == nullptr || *value == 0)
+                return size_t{0};
+            const long ms = std::clamp<long>(std::strtol(value, nullptr, 10), 0, 2000);
+            return static_cast<size_t>(kSpu2SampleRate) * static_cast<size_t>(ms) / 1000u;
+        }();
+        return frames;
+    }
+
+    // PS2X_AUDIO_EXTRA_MS=N (Kessen II 2026-12-09, diagnostics): N ms more ring capacity and max latency (target unchanged), so a
+    // burst of guest audio is queued and drained by the 5% speed-up instead of being discarded. 0 = unchanged.
+    size_t extraAudioFrames()
+    {
+        static const size_t frames = []
+        {
+            const char *value = std::getenv("PS2X_AUDIO_EXTRA_MS");
+            if (value == nullptr || *value == 0)
+                return size_t{0};
+            const long ms = std::clamp<long>(std::strtol(value, nullptr, 10), 0, 2000);
+            return static_cast<size_t>(kSpu2SampleRate) * static_cast<size_t>(ms) / 1000u;
+        }();
+        return frames;
+    }
+
+    // PS2X_AUDIO_NODROP=1 (diagnostics): never discard queued audio (max latency = capacity, capacity +1 s); the 5% speed-up drains it.
+    bool audioNoDrop()
+    {
+        static const bool on = []
+        {
+            const char *value = std::getenv("PS2X_AUDIO_NODROP");
+            return value != nullptr && std::strcmp(value, "1") == 0;
+        }();
+        return on;
+    }
+
     // raylib audio callbacks carry no user pointer.
     std::atomic<Spu2FrameRing *> g_activeRing{nullptr};
 
@@ -163,7 +206,10 @@ uint64_t spu2AudioLatencyDroppedFrames()
 
 struct Spu2AudioOutput::Impl
 {
-    Spu2FrameRing ring{kRingFrames, kPrebufferFrames, kMaxLatencyFrames, kTargetLatencyFrames};
+    Spu2FrameRing ring{kRingFrames + runAheadAudioFrames() + extraAudioFrames() + (audioNoDrop() ? size_t{kSpu2SampleRate} : size_t{0}),
+                       kPrebufferFrames,
+                       audioNoDrop() ? size_t{1u << 30} : kMaxLatencyFrames + runAheadAudioFrames() + extraAudioFrames(),
+                       kTargetLatencyFrames + runAheadAudioFrames()};
     bool started = false;
     bool unavailable = false;
 #if !defined(PLATFORM_VITA)
