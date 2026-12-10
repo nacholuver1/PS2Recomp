@@ -2840,6 +2840,9 @@ void PS2Runtime::HandleIntegerOverflow(R5900Context *ctx)
 // key edges, so a key press or a resize forces a present before the next poll (window hotkeys read it there).
 static uint64_t (*g_presentSeqSource)() = nullptr;
 void ps2SetPresentSeqSource(uint64_t (*source)()) { g_presentSeqSource = source; }
+// The host takes mouse input (its window hook reads it once per present): mouse events then force a present too.
+static bool g_hostReadsMouse = false;
+void ps2SetHostReadsMouse(bool reads) { g_hostReadsMouse = reads; }
 
 void PS2Runtime::run()
 {
@@ -2948,11 +2951,23 @@ void PS2Runtime::run()
         });
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
+        // A wheel notch, mouse press or release the last poll saw: the window's hook must see it now, so present.
+        const auto mouseEvent = []()
+        {
+            if (!g_hostReadsMouse)
+                return false;
+            if (GetMouseWheelMove() != 0.0f)
+                return true;
+            for (int b = MOUSE_BUTTON_LEFT; b <= MOUSE_BUTTON_EXTRA; ++b)
+                if (IsMouseButtonPressed(b) || IsMouseButtonReleased(b))
+                    return true;
+            return false;
+        };
         const auto idle = [&]()
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             PollInputEvents(); // EndDrawing normally does this
-            if (GetKeyPressed() != 0 || IsWindowResized())
+            if (GetKeyPressed() != 0 || IsWindowResized() || mouseEvent())
                 forcePresent = true;
             return WindowShouldClose();
         };
@@ -3040,7 +3055,7 @@ void PS2Runtime::run()
             m_debugUiDrawCallback(*this, m_debugUiUserData);
         }
         EndDrawing();
-        if (presentNewOnly && (GetKeyPressed() != 0 || IsWindowResized()))
+        if (presentNewOnly && (GetKeyPressed() != 0 || IsWindowResized() || mouseEvent()))
             forcePresent = true; // a key EndDrawing's own poll took
 
         if (WindowShouldClose())
