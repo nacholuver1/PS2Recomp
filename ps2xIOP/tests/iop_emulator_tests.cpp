@@ -1376,8 +1376,8 @@ int main()
     if (!expect(iop.debugSnapshot().emulatorCycles - cyclesBeforeDelay >= 36864u,
                 "DelayThread(1000) in an RPC handler returned before 1 ms of IOP time passed")) return 1;
 
-    // A handler's own time runs ahead of the EE's grants. With PS2X_IOP_PAYBACK=1 later grants give it back
-    // (at most 1/50 of each); without it every grant advances in full. The module load is never owed.
+    // A handler's own time runs ahead of the EE's grants. Later grants give it back (at most 1/50 of each);
+    // with PS2X_IOP_PAYBACK=0 every grant advances in full. The module load is never owed.
     {
         const uint32_t busyHandler[] = {
             0x3C080001u, // lui   t0, 1        (65536 passes)
@@ -1390,7 +1390,7 @@ int main()
             0x00000000u, // nop
         };
         const char *paybackEnv = std::getenv("PS2X_IOP_PAYBACK");
-        const bool payback = paybackEnv != nullptr && paybackEnv[0] == '1';
+        const bool payback = !(paybackEnv != nullptr && paybackEnv[0] == '0');
         constexpr uint64_t kGrant = 20000000u;
         iop.reset();
         writeRpcServerIrx(host, 0x100u, lotrSoundSid, true);

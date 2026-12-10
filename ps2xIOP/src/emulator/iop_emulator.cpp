@@ -94,7 +94,7 @@ namespace ps2x::iop::detail
             const char *v = std::getenv("PS2X_IOP_POLL_SKIP");
             return !(v != nullptr && v[0] == '0');
         }();
-        // PS2X_IOP_PAYBACK=1 (Kessen II 2026-12-10, test switch, off by default): IOP time that handlers run beyond
+        // Payback (Kessen II 2026-12-10; PS2X_IOP_PAYBACK=0 turns it off): IOP time that handlers run beyond
         // what the EE has granted (interrupts, callbacks, RPC bodies, slice overshoot) is taken back from later
         // grants. The SPU2 runs on IOP time, so without it the sound chip runs about 1% fast and starves movie audio.
         // Time the EE is blocked for (outside-thread waits, the wait before an RPC, module loads) is not owed.
@@ -102,7 +102,7 @@ namespace ps2x::iop::detail
         const bool g_iopPayback = []
         {
             const char *v = std::getenv("PS2X_IOP_PAYBACK");
-            return v != nullptr && v[0] == '1';
+            return !(v != nullptr && v[0] == '0');
         }();
         // Imports allowed inside a loop pass that may be skipped: more of them than this before the pass
         // returns to its anchor, and the anchor moves to the current call.
