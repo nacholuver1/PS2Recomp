@@ -94,6 +94,16 @@ namespace ps2x::iop::detail
             const char *v = std::getenv("PS2X_IOP_POLL_SKIP");
             return !(v != nullptr && v[0] == '0');
         }();
+        // PS2X_IOP_PAYBACK=1 (Kessen II 2026-12-10, test switch, off by default): IOP time that handlers run beyond
+        // what the EE has granted (interrupts, callbacks, RPC bodies, slice overshoot) is taken back from later
+        // grants. The SPU2 runs on IOP time, so without it the sound chip runs about 1% fast and starves movie audio.
+        // Time the EE is blocked for (outside-thread waits, the wait before an RPC, module loads) is not owed.
+        // At most 1/50 of a grant is taken: more than the drift (0.95%), less than the host ring can correct (5%).
+        const bool g_iopPayback = []
+        {
+            const char *v = std::getenv("PS2X_IOP_PAYBACK");
+            return v != nullptr && v[0] == '1';
+        }();
         // Imports allowed inside a loop pass that may be skipped: more of them than this before the pass
         // returns to its anchor, and the anchor moves to the current call.
         constexpr uint32_t kPollLoopMaxImports = 16u;
@@ -205,6 +215,8 @@ namespace ps2x::iop::detail
             nextModuleId = 1;
             hostSpu2Epoch += totalCycles; // the host SPU2's clock keeps counting across IOP resets
             totalCycles = 0;
+            grantedCycles = 0;
+            paybackCarry = 0;
             spu2Cycle = 0;
             spu2Output.clear();
             if (iopHasHostSpu2() && iopHostSpu2().reset)
@@ -922,6 +934,13 @@ namespace ps2x::iop::detail
                     << (cycles ? 100.0 * static_cast<double>(instructions) / static_cast<double>(cycles) : 0.0)
                     << "% calls/s=" << std::setprecision(0) << static_cast<double>(calls - perfLastCalls) / seconds
                     << " outside_instr=" << perfOutsideInstructions;
+                const double msPerCycle = 1000.0 / static_cast<double>(kIopClockHz);
+                out << " ahead_ms=" << std::setprecision(1)
+                    << static_cast<double>(static_cast<int64_t>(totalCycles - grantedCycles)) * msPerCycle
+                    << " excused_ms=" << static_cast<double>(excusedCycles) * msPerCycle
+                    << " payback=" << (g_iopPayback ? "on" : "off")
+                    << " repaid_ms=" << static_cast<double>(repaidCycles) * msPerCycle
+                    << " forgiven_ms=" << static_cast<double>(forgivenCycles) * msPerCycle << std::setprecision(0);
                 {
                     const uint64_t skips = g_iopPollSkips.load(std::memory_order_relaxed);
                     const uint64_t skipped = g_iopPollSkippedCycles.load(std::memory_order_relaxed);
@@ -1136,6 +1155,7 @@ namespace ps2x::iop::detail
                     woke = wokeValue;
                 }
             } restoreWait{outsideWaitReady, previousReady, outsideWaitWoke, previousWoke};
+            const ExcuseWait excuse{*this, library, ordinal};
             while (!ready() && totalCycles < giveUp)
             {
                 runCycles(wakeCycle != 0u ? std::min(kSliceCycles, std::max<uint64_t>(wakeCycle - totalCycles, 1u)) : kSliceCycles);
@@ -1171,8 +1191,13 @@ namespace ps2x::iop::detail
             { return kernel.hasCriticalSectionInProgress() || (priority >= 0 && kernel.hasReadyAtOrAbove(priority)); };
             constexpr uint64_t kSliceCycles = 2048u;
             const uint64_t giveUp = totalCycles + kIopClockHz; // a busy-looping thread must not hang the EE
-            while (mustWait() && totalCycles < giveUp)
-                runCycles(kSliceCycles);
+            {
+                lastRpcSid = request.sid;
+                lastRpcFunction = request.function;
+                const ExcuseWait excuse{*this, "rpc-prewait"};
+                while (mustWait() && totalCycles < giveUp)
+                    runCycles(kSliceCycles);
+            }
             return rpc.handleRpc(request, *this);
         }
 
@@ -1299,6 +1324,7 @@ namespace ps2x::iop::detail
 
         ModuleLoadResult loadModule(std::string_view path, const void *arguments, uint32_t argumentSize)
         {
+            const ExcuseWait excuse{*this, "load"};
             std::vector<uint8_t> image;
             if (!IopModuleLoader::readWholeHostFile(host, path, image))
             {
@@ -1310,6 +1336,7 @@ namespace ps2x::iop::detail
 
         ModuleLoadResult loadModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize)
         {
+            const ExcuseWait excuse{*this, "load-buffer"};
             std::vector<uint8_t> image;
             // sceSifLoadModuleBuffer takes an IOP address the EE filled with sceSifSetDma;
             // EE memory remains a fallback for hosts that stage the image there.
@@ -1374,6 +1401,51 @@ namespace ps2x::iop::detail
         std::vector<int16_t> spu2Output;
         uint64_t totalInstructions = 0;
         uint64_t eeCycleCarry = 0;
+        // Cycles runEeCycles has been asked for; totalCycles - grantedCycles is what the IOP is ahead by. The rest
+        // are totals for the [perf:iop] line: waits and loads not owed, cycles repaid, and lead dropped by the clamp.
+        uint64_t grantedCycles = 0;
+        uint64_t excusedCycles = 0;
+        uint64_t paybackCarry = 0;
+        uint64_t repaidCycles = 0;
+        uint64_t forgivenCycles = 0;
+        bool excusing = false; // inside an ExcuseWait: nested ones add nothing
+        uint32_t lastRpcSid = 0u; // the latest RPC, for the long-wait line
+        uint32_t lastRpcFunction = 0u;
+
+        uint64_t grantTarget = 0; // where the running grant ends in totalCycles (0 outside runEeCycles)
+
+        // Around time the EE is blocked for: what it runs past the running grant is not owed. A wait that fits
+        // inside a grant has used that grant's own time, so it excuses nothing.
+        struct ExcuseWait
+        {
+            Impl &iop;
+            const uint64_t from;
+            const bool outer;
+            const std::string_view what; // for the long-wait line
+            const uint32_t detail;
+            ExcuseWait(Impl &impl, std::string_view label, uint32_t number = 0u) noexcept
+                : iop(impl), from(impl.totalCycles), outer(!impl.excusing), what(label), detail(number)
+            {
+                iop.excusing = true;
+            }
+            ~ExcuseWait()
+            {
+                if (!outer)
+                    return;
+                iop.excusing = false;
+                if (g_iopPerfLog && iop.totalCycles > from + kIopClockHz / 20u) // over 50 ms of IOP time
+                    std::fprintf(stderr, "[iop:longwait] ms=%.1f %.*s %u rpc_sid=0x%x rpc_fn=%u\n",
+                                 static_cast<double>(iop.totalCycles - from) * 1000.0 / kIopClockHz,
+                                 static_cast<int>(what.size()), what.data(), detail, iop.lastRpcSid, iop.lastRpcFunction);
+                const uint64_t owedFrom = std::max(from, iop.grantTarget);
+                if (iop.totalCycles > owedFrom)
+                {
+                    const uint64_t added = iop.totalCycles - owedFrom;
+                    iop.excusedCycles += added;
+                    iop.grantedCycles += added;
+                }
+            }
+        };
         // Poll-loop fast-forward. The IOP is interpreted inline on the EE's host thread, and a guest
         // thread that polls without ever blocking (a stream reader checking its ring buffer: harmless on
         // hardware, where the IOP is its own CPU) makes the interpreter run every IOP cycle: 36.9 million
@@ -1494,10 +1566,31 @@ namespace ps2x::iop::detail
     void IopEmulator::runEeCycles(uint64_t eeCycles) noexcept
     {
         const uint64_t total = m_impl->eeCycleCarry + eeCycles;
-        const uint64_t iopCycles = total / 8u;
+        uint64_t iopCycles = total / 8u;
         m_impl->eeCycleCarry = total % 8u;
+        m_impl->grantedCycles += iopCycles;
+        if (g_iopPayback && m_impl->totalCycles + iopCycles > m_impl->grantedCycles)
+        {
+            uint64_t ahead = m_impl->totalCycles + iopCycles - m_impl->grantedCycles;
+            constexpr uint64_t kMaxAhead = kIopClockHz / 4u; // a longer lead is dropped, not repaid
+            if (ahead > kMaxAhead)
+            {
+                m_impl->forgivenCycles += ahead - kMaxAhead;
+                m_impl->grantedCycles += ahead - kMaxAhead;
+                ahead = kMaxAhead;
+            }
+            m_impl->paybackCarry += iopCycles; // keeps grants under 50 cycles paying too
+            const uint64_t pay = std::min(ahead, m_impl->paybackCarry / 50u);
+            m_impl->paybackCarry %= 50u;
+            m_impl->repaidCycles += pay;
+            iopCycles -= pay;
+        }
         if (iopCycles)
+        {
+            m_impl->grantTarget = m_impl->totalCycles + iopCycles;
             m_impl->runCycles(iopCycles);
+            m_impl->grantTarget = 0u;
+        }
     }
 
     RpcResult IopEmulator::handleRpc(const RpcRequest &request)

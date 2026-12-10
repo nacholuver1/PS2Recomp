@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -1374,6 +1375,51 @@ int main()
     if (!expect(iop.handleRpc(delayRequest).handled, "Delaying RPC was not handled")) return 1;
     if (!expect(iop.debugSnapshot().emulatorCycles - cyclesBeforeDelay >= 36864u,
                 "DelayThread(1000) in an RPC handler returned before 1 ms of IOP time passed")) return 1;
+
+    // A handler's own time runs ahead of the EE's grants. With PS2X_IOP_PAYBACK=1 later grants give it back
+    // (at most 1/50 of each); without it every grant advances in full. The module load is never owed.
+    {
+        const uint32_t busyHandler[] = {
+            0x3C080001u, // lui   t0, 1        (65536 passes)
+            0x2508FFFFu, // addiu t0, t0, -1
+            0x1500FFFEu, // bnez  t0, -2
+            0x00000000u, // nop
+            0x3C020001u, // lui   v0, 1
+            0x34420400u, // ori   v0, v0, 0x400
+            0x03E00008u, // jr    ra
+            0x00000000u, // nop
+        };
+        const char *paybackEnv = std::getenv("PS2X_IOP_PAYBACK");
+        const bool payback = paybackEnv != nullptr && paybackEnv[0] == '1';
+        constexpr uint64_t kGrant = 20000000u;
+        iop.reset();
+        writeRpcServerIrx(host, 0x100u, lotrSoundSid, true);
+        if (!expect(iop.loadModuleBuffer(0x100u).startResult == 0, "Busy RPC server did not start")) return 1;
+        uint64_t start = iop.debugSnapshot().emulatorCycles;
+        iop.runEeCycles(8u * kGrant);
+        if (!expect(iop.debugSnapshot().emulatorCycles - start >= kGrant, "Module load time was taken from a grant")) return 1;
+        if (!expect(iop.writeMemory(0x00010300u, busyHandler, sizeof(busyHandler)), "Could not install the busy handler")) return 1;
+        RpcRequest busyRequest{};
+        busyRequest.sid = lotrSoundSid;
+        const uint64_t beforeHandler = iop.debugSnapshot().emulatorCycles;
+        if (!expect(iop.handleRpc(busyRequest).handled, "Busy RPC was not handled")) return 1;
+        const uint64_t handlerCycles = iop.debugSnapshot().emulatorCycles - beforeHandler;
+        if (!expect(handlerCycles > 100000u, "The busy handler did not take its time")) return 1;
+        // A small grant gives back at most a 50th of itself; a big one gives back the rest and no more.
+        constexpr uint64_t kSmall = 100000u;
+        start = iop.debugSnapshot().emulatorCycles;
+        iop.runEeCycles(8u * kSmall);
+        const uint64_t small = iop.debugSnapshot().emulatorCycles - start;
+        if (!expect(payback ? small >= kSmall - kSmall / 50u - 64u && small < kSmall - kSmall / 50u + 64u
+                            : small >= kSmall,
+                    "A grant repaid more or less than its share")) return 1;
+        start = iop.debugSnapshot().emulatorCycles;
+        iop.runEeCycles(8u * kGrant);
+        const uint64_t advanced = iop.debugSnapshot().emulatorCycles - start;
+        const uint64_t owed = handlerCycles - kSmall / 50u;
+        if (!expect(payback ? advanced + 4096u >= kGrant - owed && advanced <= kGrant - owed + 4096u : advanced >= kGrant,
+                    "Handler time was not repaid as the switch asks")) return 1;
+    }
 
     constexpr uint32_t relocatableRpcSid = 0xA11CE001u;
     writeRelocatableRpcServerIrx(host, 0x100u);

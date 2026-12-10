@@ -325,11 +325,24 @@ void Spu2AudioOutput::submit(const int16_t *samples, size_t frames)
 {
     static Spu2WavCapture capture;
     capture.append(samples, frames);
+    // PS2X_PERF_LOG (Kessen II 2026-12-10): a line when the ring has discarded sound, placed on the capture's timeline.
+    static const bool logDrops = std::getenv("PS2X_PERF_LOG") != nullptr;
+    static uint64_t submitted = 0u, droppedSeen = 0u;
+    submitted += frames;
     if (!m_impl->started && !m_impl->unavailable)
         m_impl->start();
     if (m_impl->started)
     {
         g_pushedFrames.fetch_add(frames, std::memory_order_relaxed);
-        m_impl->ring.push(samples, frames);
+        const size_t accepted = m_impl->ring.push(samples, frames);
+        const uint64_t dropped = m_impl->ring.latencyDroppedFrames();
+        if (logDrops && dropped != droppedSeen)
+        {
+            std::fprintf(stderr, "[audio:drop] end_s=%.3f frames=%llu rejected_newest=%zu queued=%zu chunk=%zu\n",
+                         static_cast<double>(submitted) / kSpu2SampleRate,
+                         static_cast<unsigned long long>(dropped - droppedSeen), frames - accepted,
+                         m_impl->ring.available(), frames);
+            droppedSeen = dropped;
+        }
     }
 }

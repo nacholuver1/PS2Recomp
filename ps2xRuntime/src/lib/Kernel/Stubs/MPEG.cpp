@@ -1487,7 +1487,7 @@ namespace ps2_stubs
                     const MpegPesHeader pes = parsePesHeader(buffer.data(), packetEnd);
                     const size_t payloadStart = pes.payloadOffset;
                     // Diagnostic: PS2X_MPEG_AUDIO_LOG=1 lists the audio packets handed to the
-                    // game's stream callbacks (first 600).
+                    // game's stream callbacks (first 20000).
                     {
                         static const bool on = []()
                         {
@@ -1495,7 +1495,7 @@ namespace ps2_stubs
                             return v && v[0] == '1';
                         }();
                         static uint32_t s_lines = 0u;
-                        if (on && s_lines < 600u)
+                        if (on && s_lines < 20000u)
                         {
                             ++s_lines;
                             const uint32_t firstAddr = payloadStart < playback.pssGuestAddrs.size() ? playback.pssGuestAddrs[payloadStart] : 0u;
