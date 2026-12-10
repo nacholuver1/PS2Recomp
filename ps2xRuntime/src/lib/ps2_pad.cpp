@@ -37,6 +37,11 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
     data[3] = 0xFF;
     data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
 
+    // One controller: port 2 is a second pad that nobody touches. A copy of port 1 here breaks games that
+    // read both ports into one word (Kessen II's map screen wants that word to be exactly Triangle).
+    if (port != 0)
+        return true;
+
     uint16_t btns = 0xFFFFu;
     constexpr int kGamepad = 0;
     const bool useGamepad = IsGamepadAvailable(kGamepad);

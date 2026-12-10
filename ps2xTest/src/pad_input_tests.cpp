@@ -2,6 +2,7 @@
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
 #include "Stubs/Pad.h"
+#include "runtime/ps2_pad.h"
 
 #include <cstring>
 #include <vector>
@@ -50,9 +51,9 @@ namespace
         ps2_stubs::scePadPortClose(rdram.data(), &ctx, nullptr);
     }
 
-    void runPadRead(R5900Context &ctx, std::vector<uint8_t> &rdram)
+    void runPadRead(R5900Context &ctx, std::vector<uint8_t> &rdram, uint32_t port = 0)
     {
-        setRegU32(ctx, 4, 0u);
+        setRegU32(ctx, 4, port);
         setRegU32(ctx, 5, 0u);
         setRegU32(ctx, 6, kPadDataAddr); // a2
         ps2_stubs::scePadRead(rdram.data(), &ctx, nullptr);
@@ -151,6 +152,42 @@ void register_pad_input_tests()
             setRegU32(ctx, 4, static_cast<uint32_t>(socket));
             ps2_stubs::scePad2GetState(rdram.data(), &ctx, nullptr);
             t.Equals(static_cast<int32_t>(getRegU32(&ctx, 2)), 0, "a deleted socket should report no link");
+        });
+
+        tc.Run("input for the first controller does not appear on port 2", [](TestCase &t)
+               {
+            // Kessen II compares the pressed word of both ports with exactly Triangle on its map screen
+            // (2026-12-09), so a mirrored port 2 made the button do nothing.
+            PSPadBackend backend;
+            backend.setScriptedButtons(kPadBtnTriangle);
+            backend.setScriptedSticks(0x80808000u); // left stick fully left
+            backend.setInputHook([](void *, int, uint16_t &pressed, uint32_t &) { pressed |= kPadBtnCross; }, nullptr);
+
+            uint8_t first[32]{}, second[32]{};
+            t.IsTrue(backend.readState(0, 0, first, sizeof(first)), "port 1 should read");
+            t.IsTrue(backend.readState(1, 0, second, sizeof(second)), "port 2 should read");
+
+            const uint16_t firstButtons = static_cast<uint16_t>(first[2] | (first[3] << 8));
+            t.IsTrue((firstButtons & (kPadBtnTriangle | kPadBtnCross)) == 0, "port 1 should see the input");
+            t.Equals(static_cast<uint32_t>(second[2] | (second[3] << 8)), static_cast<uint32_t>(0xFFFF),
+                     "port 2 should have no button down");
+            t.Equals(second[6], static_cast<uint8_t>(0x80), "port 2 left stick should be centred");
+        });
+
+        tc.Run("the override state does not appear on port 2", [](TestCase &t)
+               {
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0);
+            R5900Context ctx;
+
+            ps2_stubs::scePadInit(rdram.data(), &ctx, nullptr);
+            openPadPort(ctx, rdram, 1u);
+            ps2_stubs::setPadOverrideState(static_cast<uint16_t>(0xFFFFu & ~kPadBtnTriangle), 0x80, 0x80, 0x80, 0x80);
+
+            runPadRead(ctx, rdram, 1u);
+            t.IsTrue((readButtons(rdram) & kPadBtnTriangle) != 0, "port 2 should not see the override");
+
+            ps2_stubs::clearPadOverrideState();
+            closePadPort(ctx, rdram, 1u);
         });
 
         tc.Run("scePadRead button bits are active-low", [](TestCase &t)

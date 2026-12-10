@@ -367,7 +367,7 @@ namespace ps2_stubs
             bool useOverride = false;
             {
                 std::lock_guard<std::mutex> lock(g_padOverrideMutex);
-                if (g_padOverrideEnabled)
+                if (g_padOverrideEnabled && port == 0) // port 2 stays idle (ps2_pad.cpp)
                 {
                     state = g_padOverrideState;
                     useOverride = true;
@@ -387,7 +387,7 @@ namespace ps2_stubs
                     state.ly = backendData[7];
                     usedBackend = true;
                 }
-                else
+                else if (port == 0) // host input reaches port 1 only
                 {
                     applyGamepadState(state);
                     applyKeyboardState(state, portState.analogMode);
@@ -396,13 +396,15 @@ namespace ps2_stubs
 
             if (padLogEnabled())
             {
-                static int sourceReports = 0;
-                static bool lastBackend = false, lastOverride = false;
-                if (sourceReports < 20 && (sourceReports == 0 || lastBackend != usedBackend || lastOverride != useOverride))
+                // Per port: the ports can take their input from different sources.
+                static int sourceReports[kPadPortCount]{};
+                static bool lastBackend[kPadPortCount]{}, lastOverride[kPadPortCount]{};
+                if (sourceReports[port] < 20 &&
+                    (sourceReports[port] == 0 || lastBackend[port] != usedBackend || lastOverride[port] != useOverride))
                 {
-                    ++sourceReports;
-                    lastBackend = usedBackend;
-                    lastOverride = useOverride;
+                    ++sourceReports[port];
+                    lastBackend[port] = usedBackend;
+                    lastOverride[port] = useOverride;
                     std::printf("[pad] source port=%d backend=%d override=%d runtime=%p\n", port, usedBackend ? 1 : 0,
                                 useOverride ? 1 : 0, static_cast<void *>(runtime));
                 }
