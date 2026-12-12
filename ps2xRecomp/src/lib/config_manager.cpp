@@ -86,6 +86,16 @@ namespace ps2recomp
             {
                 throw std::runtime_error("guest_abi needs table_register_function (the set's register function name)");
             }
+            config.guestSetId = toml::find_or<std::string>(general, "guest_set_id", config.guestSetId);
+            if (config.guestAbi)
+            {
+                // A C string literal in the registrar: letters, digits and '_' only.
+                bool ok = !config.guestSetId.empty() && config.guestSetId.size() <= 32;
+                for (char c : config.guestSetId)
+                    ok = ok && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_');
+                if (!ok)
+                    throw std::runtime_error("guest_abi needs guest_set_id (the set's identity: letters, digits, '_', up to 32)");
+            }
             if (general.contains("table_end_min"))
             {
                 const auto &endMinValue = general.at("table_end_min");
@@ -347,6 +357,8 @@ namespace ps2recomp
             general["table_end_min"] = static_cast<int64_t>(config.tableEndMin);
         if (config.guestAbi)
             general["guest_abi"] = true;
+        if (!config.guestSetId.empty())
+            general["guest_set_id"] = config.guestSetId;
         general["skip"] = config.skipFunctions;
         general["stubs"] = config.stubImplementations;
         general["entry_points"] = config.entryPointHints;

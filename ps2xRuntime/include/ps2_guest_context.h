@@ -7,7 +7,7 @@
 // intrinsics headers. Under MSVC (the static developer build) the compat functions are the std:: ones the code used
 // before, so that build computes exactly what it did.
 //
-// ABI (docs/first-start-build.md, step 2). R5900Context, Ps2HostApi and Ps2GuestTable cross the boundary between
+// ABI (docs/first-start-build.md, steps 2 and 3). R5900Context, Ps2HostApi and Ps2GuestTable cross the boundary between
 // the MSVC-built exe and clang-built DLLs: their layouts are frozen by the static_asserts below (literal numbers, so
 // both compilers check the same thing), and any change bumps PS2_GUEST_ABI_VERSION. No __m128/__m128i is passed or
 // returned by value across it: MSVC returns union __m128i from member functions through a hidden pointer, clang in
@@ -266,19 +266,22 @@ static inline void ps2TraceGuestRangeWrite(uint8_t *rdram,
     // TODO we dont need this anymore so on next release it will be deleted
 }
 
-// ---- guest ABI -------------------------------------------------------------------------------------------------
+// ---- guest ABI ----------------------------------------------------------------------------------------------
 // Version of everything in this header that crosses the exe/DLL boundary. A game DLL built for another version
-// refuses to register (k2_register returns PS2_GUEST_ERR_ABI).
-#define PS2_GUEST_ABI_VERSION 1u
+// refuses to register (its register function returns PS2_GUEST_ERR_ABI).
+// 2: guest functions have the host's exact type (PS2Runtime* handle), typed slots, set identity, bind once.
+#define PS2_GUEST_ABI_VERSION 2u
 
 enum Ps2GuestError : int32_t
 {
     PS2_GUEST_OK = 0,
-    PS2_GUEST_ERR_ABI = 1,   // version, structure sizes or the syscall/stub lists differ between exe and set
+    PS2_GUEST_ERR_ABI = 1,   // version, structure sizes or the syscall/stub lists differ between exe and set, or a
+                             // second, different host table
     PS2_GUEST_ERR_RANGE = 2, // the set's addresses do not fit the table the host passed
+    PS2_GUEST_ERR_SET = 3,   // the set is not the one the host asked for (a renamed or swapped set)
 };
 
-// Branch kinds as numbers; PS2Runtime::GuestBranchKind and ps2guest::Runtime::GuestBranchKind are asserted equal.
+// Branch kinds as numbers; PS2Runtime::GuestBranchKind and ps2guest::GuestBranchKind are asserted equal.
 enum Ps2GuestBranchKind : uint32_t
 {
     PS2_GUEST_BRANCH_DIRECT_JUMP = 0,
@@ -288,11 +291,15 @@ enum Ps2GuestBranchKind : uint32_t
     PS2_GUEST_BRANCH_RETURN = 4,
 };
 
-// A host function guest code calls by index (syscalls and stubs). runtime is the host's PS2Runtime*.
-typedef void (*Ps2GuestHostCall)(uint8_t *rdram, R5900Context *ctx, void *runtime);
+// The host's runtime class. Host code sees its definition (ps2_runtime.h); guest code never does: to the game code a
+// PS2Runtime* is an opaque handle it only passes back to the host. Every function that crosses the boundary has
+// exactly this type, on both sides: the generated game functions, the host's own functions in the table (overrides,
+// probes), the syscall and stub handlers (PS2Runtime::RecompiledFunction is the same type).
+class PS2Runtime;
+typedef void (*Ps2GuestFunction)(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
 
-// The functions the host gives each set of game code. rt is always the host's PS2Runtime*, opaque to the guest.
-// 128-bit values go through pointers to 16 bytes (see the ABI note at the top).
+// The functions the host gives each set of game code. 128-bit values go through pointers to 16 bytes (see the ABI
+// note at the top).
 struct Ps2HostApi
 {
     uint32_t size;         // sizeof(Ps2HostApi)
@@ -301,39 +308,40 @@ struct Ps2HostApi
     uint32_t callListHash; // ps2g_callListHash(): names and order of PS2_SYSCALL_LIST and PS2_STUB_LIST
     uint32_t syscallCount;
     uint32_t stubCount;
-    bool (*dispatchGuestBranch)(void *rt, uint8_t *rdram, R5900Context *ctx, uint32_t targetPc, uint32_t sourcePc,
+    bool (*dispatchGuestBranch)(PS2Runtime *rt, uint8_t *rdram, R5900Context *ctx, uint32_t targetPc, uint32_t sourcePc,
                                 uint32_t fallthroughPc, uint32_t kind, const char *debugName);
-    bool (*eeCheckpointDue)(void *rt, uint32_t cycles);
-    uint8_t (*load8)(void *rt, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
-    uint16_t (*load16)(void *rt, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
-    uint32_t (*load32)(void *rt, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
-    uint64_t (*load64)(void *rt, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
-    void (*load128)(void *rt, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, void *out16);
-    void (*store8)(void *rt, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8_t value);
-    void (*store16)(void *rt, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint16_t value);
-    void (*store32)(void *rt, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value);
-    void (*store64)(void *rt, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint64_t value);
-    void (*store128)(void *rt, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, const void *value16);
-    void (*handleSyscall)(void *rt, uint8_t *rdram, R5900Context *ctx, uint32_t encodedSyscallId);
-    void (*handleBreak)(void *rt, uint8_t *rdram, R5900Context *ctx);
-    void (*signalException)(void *rt, R5900Context *ctx, uint32_t exception);
-    void (*executeVU0Microprogram)(void *rt, uint8_t *rdram, R5900Context *ctx, uint32_t address);
-    void (*todoNamed)(const char *name, uint8_t *rdram, R5900Context *ctx, void *rt);
-    const Ps2GuestHostCall *syscalls; // [syscallCount], PS2_SYSCALL_LIST order
-    const Ps2GuestHostCall *stubs;    // [stubCount], PS2_STUB_LIST order
+    bool (*eeCheckpointDue)(PS2Runtime *rt, uint32_t cycles);
+    uint8_t (*load8)(PS2Runtime *rt, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
+    uint16_t (*load16)(PS2Runtime *rt, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
+    uint32_t (*load32)(PS2Runtime *rt, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
+    uint64_t (*load64)(PS2Runtime *rt, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
+    void (*load128)(PS2Runtime *rt, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, void *out16);
+    void (*store8)(PS2Runtime *rt, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8_t value);
+    void (*store16)(PS2Runtime *rt, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint16_t value);
+    void (*store32)(PS2Runtime *rt, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value);
+    void (*store64)(PS2Runtime *rt, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint64_t value);
+    void (*store128)(PS2Runtime *rt, uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, const void *value16);
+    void (*handleSyscall)(PS2Runtime *rt, uint8_t *rdram, R5900Context *ctx, uint32_t encodedSyscallId);
+    void (*handleBreak)(PS2Runtime *rt, uint8_t *rdram, R5900Context *ctx);
+    void (*signalException)(PS2Runtime *rt, R5900Context *ctx, uint32_t exception);
+    void (*executeVU0Microprogram)(PS2Runtime *rt, uint8_t *rdram, R5900Context *ctx, uint32_t address);
+    void (*todoNamed)(const char *name, uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt);
+    const Ps2GuestFunction *syscalls; // [syscallCount], PS2_SYSCALL_LIST order
+    const Ps2GuestFunction *stubs;    // [stubCount], PS2_STUB_LIST order
 };
 
-// What a set's register function fills. Query: slots == nullptr, the set writes setBegin/setEnd (its first function
-// address and one past its last registered address) and returns. Fill: the host passes slotCount zeroed slots for
-// addresses base, base + 4, ...; the set checks that its range fits, then writes its function pointers (as void*:
-// the host converts them to its own function type).
+// What a set's register function fills. setId names the set the host asks for ("resident", "ovl005", "audit"); a set
+// with another id refuses (PS2_GUEST_ERR_SET). Query: slots == nullptr, the set writes setBegin/setEnd (its first
+// function address and one past its last registered address) and returns. Fill: the host passes slotCount slots, all
+// nullptr, for addresses base, base + 4, ...; the set checks that its range fits, then writes its functions.
 struct Ps2GuestTable
 {
-    void **slots;
+    Ps2GuestFunction *slots;
     uint32_t base;
     uint32_t slotCount;
     uint32_t setBegin;
     uint32_t setEnd;
+    const char *setId;
 };
 
 typedef int32_t (*Ps2GuestRegisterFn)(const Ps2HostApi *api, Ps2GuestTable *table);
@@ -397,6 +405,7 @@ static_assert(offsetof(R5900Context, fcr31) == 1640, "R5900Context layout");
 static_assert(sizeof(Ps2HostApi) == 24 + 19 * 8, "Ps2HostApi layout changed: bump PS2_GUEST_ABI_VERSION");
 static_assert(offsetof(Ps2HostApi, dispatchGuestBranch) == 24 && offsetof(Ps2HostApi, stubs) == 24 + 18 * 8,
               "Ps2HostApi layout");
-static_assert(sizeof(Ps2GuestTable) == 24 && offsetof(Ps2GuestTable, setEnd) == 20, "Ps2GuestTable layout");
+static_assert(sizeof(Ps2GuestTable) == 32 && offsetof(Ps2GuestTable, setEnd) == 20 && offsetof(Ps2GuestTable, setId) == 24,
+              "Ps2GuestTable layout changed: bump PS2_GUEST_ABI_VERSION");
 
 #endif // PS2_GUEST_CONTEXT_H

@@ -1058,7 +1058,7 @@ namespace ps2recomp
             m_codeGenerator->setReporter(&m_reporter);
             m_codeGenerator->setSymbolPrefix(m_config.symbolPrefix);
             m_codeGenerator->setFunctionTableOptions(m_config.tableRegisterFunction, m_config.tableEndMin);
-            m_codeGenerator->setGuestAbi(m_config.guestAbi);
+            m_codeGenerator->setGuestAbi(m_config.guestAbi, m_config.guestSetId);
             std::unordered_map<uint32_t, std::string> relocationCallNames;
             relocationCallNames.reserve(m_relocations.size());
             for (const auto &reloc : m_relocations)
@@ -1346,8 +1346,8 @@ namespace ps2recomp
                 {
                     std::string generatedName = m_codeGenerator->getFunctionName(function.start);
                     std::stringstream stub;
-                    stub << "void " << generatedName
-                         << "(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {\n";
+                    stub << "void " << generatedName << "(" << m_codeGenerator->functionParameters() << ") {\n"
+                         << m_codeGenerator->functionPrologue();
                     stub << "#ifdef _DEBUG\n";
                     stub << "    PS_LOG_ENTRY(\"" << generatedName << "\");\n";
                     stub << "#endif\n";

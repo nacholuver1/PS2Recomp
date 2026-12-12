@@ -60,7 +60,19 @@ namespace ps2recomp
         // Register-function mode and minimum End for register_functions.cpp (see RecompilerConfig).
         void setFunctionTableOptions(const std::string &registerFunctionName, uint32_t tableEndMin);
         // Guest ABI mode (RecompilerConfig::guestAbi).
-        void setGuestAbi(bool guestAbi) { m_guestAbi = guestAbi; }
+        void setGuestAbi(bool guestAbi, const std::string &setId = std::string())
+        {
+            m_guestAbi = guestAbi;
+            m_guestSetId = setId;
+        }
+        // The parameter list of a generated function definition, and what opens its body (guest ABI: the facade).
+        const char *functionParameters() const
+        {
+            return m_guestAbi ? "uint8_t* rdram, R5900Context* ctx, PS2Runtime *ps2g_rt"
+                              : "uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime";
+        }
+        const char *functionPrologue() const { return m_guestAbi ? "    PS2_GUEST_FACADE\n" : ""; }
+        const char *branchKindScope() const { return m_guestAbi ? "::ps2guest::GuestBranchKind" : "PS2Runtime::GuestBranchKind"; }
 
         AnalysisResult collectInternalBranchTargets(const Function &function,
                                                   const std::vector<Instruction> &instructions,
@@ -81,6 +93,7 @@ namespace ps2recomp
         std::string m_tableRegisterFunction;
         uint32_t m_tableEndMin = 0;
         bool m_guestAbi = false;
+        std::string m_guestSetId;
 
         std::string translateInstruction(const Instruction &inst);
         std::string translateInstruction(const Instruction &inst, const MemoryAccessHint &memoryHint);

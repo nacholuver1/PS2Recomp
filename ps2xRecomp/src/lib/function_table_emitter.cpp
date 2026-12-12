@@ -169,9 +169,9 @@ namespace ps2recomp
         if (cg.m_guestAbi)
         {
             // Guest ABI mode: freestanding register function (no stdio, no abort, no static initializer), named by
-            // table_register_function in a static build and k2_register in a DLL (PS2_GUEST_REGISTER). Query call
-            // (table->slots == nullptr): report the set's range. Fill call: check the range fits the host's table,
-            // then store each function as void* (the host converts them to its own function pointer type).
+            // table_register_function (exported from a DLL: PS2_GUEST_REGISTER). It refuses a host that asks for
+            // another set (guest_set_id). Query call (table->slots == nullptr): report the set's range. Fill call:
+            // check the range fits the host's table, then store each function (the host's own function type).
             const std::string &fn = cg.m_tableRegisterFunction;
             ss << "#include \"ps2_guest_abi.h\"\n";
             ss << "#include <ps2_recompiled_functions.h>\n";
@@ -183,7 +183,7 @@ namespace ps2recomp
                 ss << "namespace\n{\n";
                 ss << "    struct Ps2GuestEntry\n    {\n";
                 ss << "        uint32_t address;\n";
-                ss << "        void (*fn)(uint8_t *, R5900Context *, PS2Runtime *);\n";
+                ss << "        Ps2GuestFunction fn;\n";
                 ss << "    };\n";
                 ss << "    const Ps2GuestEntry kPs2GuestEntries[] = {\n";
                 for (const auto &[address, name] : entries)
@@ -193,14 +193,17 @@ namespace ps2recomp
                 ss << "    };\n";
                 ss << "}\n\n";
             }
+            // Guest ABI v2: the host names the set it wants (setId); slots are typed and arrive cleared.
             ss << "PS2_GUEST_REGISTER(" << fn << ")\n{\n";
             ss << "    if (table == nullptr || !::ps2guest::bind(api))\n";
             ss << "        return PS2_GUEST_ERR_ABI;\n";
+            ss << "    if (!::ps2guest::sameSet(table->setId, \"" << cg.m_guestSetId << "\"))\n";
+            ss << "        return PS2_GUEST_ERR_SET;\n";
             ss << "    table->setBegin = 0x" << std::hex << tableBase << "u;\n";
             ss << "    table->setEnd = 0x" << tableEnd << "u;\n";
             ss << "    if (table->slots == nullptr)\n";
             ss << "        return PS2_GUEST_OK;\n";
-            ss << "    void **const slots = table->slots;\n";
+            ss << "    Ps2GuestFunction *const slots = table->slots;\n";
             ss << "    const uint32_t base = table->base;\n";
             ss << "    const uint32_t slotCount = table->slotCount;\n";
             if (!entries.empty())
@@ -208,13 +211,12 @@ namespace ps2recomp
                 ss << "    if ((base & 3u) != 0u || base > 0x" << tableBase << "u || ((0x" << entriesEnd
                    << "u - base) >> 2) > slotCount)\n";
                 ss << "        return PS2_GUEST_ERR_RANGE;\n";
-            }
-            ss << "    for (uint32_t i = 0; i < slotCount; ++i)\n";
-            ss << "        slots[i] = nullptr;\n";
-            if (!entries.empty())
-            {
                 ss << "    for (const Ps2GuestEntry &e : kPs2GuestEntries)\n";
-                ss << "        slots[(e.address - base) >> 2] = reinterpret_cast<void *>(e.fn);\n";
+                ss << "        slots[(e.address - base) >> 2] = e.fn;\n";
+            }
+            else
+            {
+                ss << "    (void)slots;\n    (void)base;\n    (void)slotCount;\n";
             }
             ss << "    return PS2_GUEST_OK;\n";
             ss << "}\n";

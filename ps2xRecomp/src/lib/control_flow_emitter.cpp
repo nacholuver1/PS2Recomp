@@ -193,11 +193,12 @@ namespace ps2recomp
                                                        bool returnOnTransfer)
     {
         m_ss << fmt::format(
-            "{}if (!runtime->dispatchGuestBranch(rdram, ctx, {}, 0x{:X}u, 0x{:X}u, PS2Runtime::GuestBranchKind::{}, \"{}\")) {{\n",
+            "{}if (!runtime->dispatchGuestBranch(rdram, ctx, {}, 0x{:X}u, 0x{:X}u, {}::{}, \"{}\")) {{\n",
             indent,
             targetExpression,
             sourcePc,
             returnPc,
+            m_gen.branchKindScope(),
             runtimeKind,
             debugName);
         if (returnOnTransfer)
@@ -259,7 +260,7 @@ namespace ps2recomp
             m_ss << indent << "#if defined(PS2X_STRICT_RETURN_DIAGNOSTICS) && PS2X_STRICT_RETURN_DIAGNOSTICS\n";
             m_ss << indent << "(void)runtime->dispatchGuestBranch(rdram, ctx, " << jumpTargetExpression
                  << ", 0x" << fmt::format("{:X}", branchPc())
-                 << "u, 0u, PS2Runtime::GuestBranchKind::Return, \"JR $ra\");\n";
+                 << "u, 0u, " << m_gen.branchKindScope() << "::Return, \"JR $ra\");\n";
             m_ss << indent << "return;\n";
             m_ss << indent << "#else\n";
             m_ss << indent << "ctx->pc = " << jumpTargetExpression << ";\n";

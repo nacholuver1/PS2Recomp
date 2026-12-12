@@ -196,8 +196,11 @@ namespace ps2recomp
         // C++ library, no host runtime headers), so it can be compiled freestanding into a game DLL; stubs and syscalls
         // are called by index through the host's table (PS2_CALL_STUB/PS2_CALL_SYSCALL), and register_functions.cpp
         // defines `int32_t <table_register_function>(const Ps2HostApi*, Ps2GuestTable*)` (k2_register in a DLL).
-        // Needs table_register_function.
+        // Needs table_register_function and guest_set_id.
         bool guestAbi = false;
+        // Guest ABI: the set's identity ("resident", "ovl005"); its register function refuses a host that asks for
+        // another set (Ps2GuestTable::setId).
+        std::string guestSetId;
         std::vector<std::string> skipFunctions;
         std::unordered_map<uint32_t, std::string> patches;
         std::vector<std::string> stubImplementations;

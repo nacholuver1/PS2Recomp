@@ -341,11 +341,15 @@ void register_code_generator_tests()
         CodeGenerator gen({}, {});
         gen.setRenamedFunctions({{func.start, "only_0x140000"}});
         gen.setFunctionTableOptions("kzRegister", 0x140100u);
-        gen.setGuestAbi(true);
+        gen.setGuestAbi(true, "ovl007");
 
         const std::string generated = gen.generateFunction(func, {makeNop(func.start)}, true);
         t.IsTrue(generated.find("#include \"ps2_guest_abi.h\"") != std::string::npos,
                  "guest code includes the guest ABI header");
+        // ABI v2: the host's exact function type (PS2Runtime* handle) and the facade as the first statement.
+        t.IsTrue(generated.find("void only_0x140000(uint8_t* rdram, R5900Context* ctx, PS2Runtime *ps2g_rt) {\n    PS2_GUEST_FACADE\n") !=
+                     std::string::npos,
+                 "guest functions take the handle and open with the facade");
         t.IsTrue(generated.find("ps2_runtime.h") == std::string::npos &&
                      generated.find("ps2_runtime_macros.h") == std::string::npos &&
                      generated.find("ps2_syscalls.h") == std::string::npos &&
@@ -355,6 +359,11 @@ void register_code_generator_tests()
         const std::string reg = gen.generateFunctionRegistration({func}, {});
         t.IsTrue(reg.find("PS2_GUEST_REGISTER(kzRegister)") != std::string::npos, "register function named by the config");
         t.IsTrue(reg.find("::ps2guest::bind(api)") != std::string::npos, "the ABI is checked before anything else");
+        t.IsTrue(reg.find("if (!::ps2guest::sameSet(table->setId, \"ovl007\"))\n        return PS2_GUEST_ERR_SET;") !=
+                     std::string::npos && reg.find("sameSet") < reg.find("table->setBegin"),
+                 "the set checks its identity before it answers");
+        t.IsTrue(reg.find("Ps2GuestFunction fn;") != std::string::npos && reg.find("void *") == std::string::npos,
+                 "typed slots: no void* conversion");
         t.IsTrue(reg.find("table->setBegin = 0x140000u;") != std::string::npos &&
                      reg.find("table->setEnd = 0x140100u;") != std::string::npos,
                  "the query reports the set's range, End raised by table_end_min");
@@ -362,7 +371,7 @@ void register_code_generator_tests()
                      reg.find("return PS2_GUEST_ERR_RANGE;") != std::string::npos,
                  "a table that does not fit is refused with an error code");
         t.IsTrue(reg.find("{0x140000u, &only_0x140000},") != std::string::npos &&
-                     reg.find("slots[(e.address - base) >> 2] = reinterpret_cast<void *>(e.fn);") != std::string::npos,
+                     reg.find("slots[(e.address - base) >> 2] = e.fn;") != std::string::npos,
                  "slots are filled relative to the host's base");
         t.IsTrue(reg.find("fprintf") == std::string::npos && reg.find("abort") == std::string::npos &&
                      reg.find("g_ps2RecompiledFunctionTable") == std::string::npos && reg.find("ps2_runtime.h") == std::string::npos,
