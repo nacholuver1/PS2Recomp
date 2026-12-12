@@ -40,7 +40,13 @@ namespace ps2recomp
         std::stringstream ss;
         cg.m_currentFunctionName = function.name;
 
-        if (useHeaders)
+        if (useHeaders && cg.m_guestAbi)
+        {
+            ss << "#include \"ps2_guest_abi.h\"\n";
+            ss << "#include <ps2_recompiled_functions.h>\n";
+            ss << "#include <ps2_recompiled_stubs.h>\n\n";
+        }
+        else if (useHeaders)
         {
             ss << "#include <stdexcept>\n";
             ss << "#include \"ps2_runtime_macros.h\"\n";

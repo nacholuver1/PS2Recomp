@@ -2,6 +2,7 @@
 #include "ps2recomp/code_generator.h"
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/types.h"
+#include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 
 #include <cmath>

@@ -1,9 +1,9 @@
 #ifndef PS2_ADDRESS_H
 #define PS2_ADDRESS_H
 
-#include <cstdint>
+#include <stdint.h>
 
-#include "runtime/ps2_memory.h"
+#include "ps2_memory_map.h"
 
 static inline constexpr uint32_t PS2_EE_UNCACHED_RAM_MIRROR_BASE = 0x20000000u;
 static inline constexpr uint32_t PS2_EE_UNCACHED_RAM_MIRROR_SIZE = 0x20000000u;

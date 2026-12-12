@@ -2,6 +2,7 @@
 #include "runtime/ps2_host_gs.h"
 
 #include "ps2_log.h"
+#include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 
 #include <algorithm>

@@ -166,6 +166,60 @@ namespace ps2recomp
         const uint32_t slotCount = (tableEnd - tableBase) >> 2;
 
         std::stringstream ss;
+        if (cg.m_guestAbi)
+        {
+            // Guest ABI mode: freestanding register function (no stdio, no abort, no static initializer), named by
+            // table_register_function in a static build and k2_register in a DLL (PS2_GUEST_REGISTER). Query call
+            // (table->slots == nullptr): report the set's range. Fill call: check the range fits the host's table,
+            // then store each function as void* (the host converts them to its own function pointer type).
+            const std::string &fn = cg.m_tableRegisterFunction;
+            ss << "#include \"ps2_guest_abi.h\"\n";
+            ss << "#include <ps2_recompiled_functions.h>\n";
+            ss << "#include <ps2_recompiled_stubs.h>\n\n";
+            // The entries as constant data (address constants: no static initializer), filled by one loop. One
+            // statement per entry instead made a 100,000-statement function that clang -O2 took minutes over.
+            if (!entries.empty())
+            {
+                ss << "namespace\n{\n";
+                ss << "    struct Ps2GuestEntry\n    {\n";
+                ss << "        uint32_t address;\n";
+                ss << "        void (*fn)(uint8_t *, R5900Context *, PS2Runtime *);\n";
+                ss << "    };\n";
+                ss << "    const Ps2GuestEntry kPs2GuestEntries[] = {\n";
+                for (const auto &[address, name] : entries)
+                {
+                    ss << "        {0x" << std::hex << address << "u, &" << name << "},\n";
+                }
+                ss << "    };\n";
+                ss << "}\n\n";
+            }
+            ss << "PS2_GUEST_REGISTER(" << fn << ")\n{\n";
+            ss << "    if (table == nullptr || !::ps2guest::bind(api))\n";
+            ss << "        return PS2_GUEST_ERR_ABI;\n";
+            ss << "    table->setBegin = 0x" << std::hex << tableBase << "u;\n";
+            ss << "    table->setEnd = 0x" << tableEnd << "u;\n";
+            ss << "    if (table->slots == nullptr)\n";
+            ss << "        return PS2_GUEST_OK;\n";
+            ss << "    void **const slots = table->slots;\n";
+            ss << "    const uint32_t base = table->base;\n";
+            ss << "    const uint32_t slotCount = table->slotCount;\n";
+            if (!entries.empty())
+            {
+                ss << "    if ((base & 3u) != 0u || base > 0x" << tableBase << "u || ((0x" << entriesEnd
+                   << "u - base) >> 2) > slotCount)\n";
+                ss << "        return PS2_GUEST_ERR_RANGE;\n";
+            }
+            ss << "    for (uint32_t i = 0; i < slotCount; ++i)\n";
+            ss << "        slots[i] = nullptr;\n";
+            if (!entries.empty())
+            {
+                ss << "    for (const Ps2GuestEntry &e : kPs2GuestEntries)\n";
+                ss << "        slots[(e.address - base) >> 2] = reinterpret_cast<void *>(e.fn);\n";
+            }
+            ss << "    return PS2_GUEST_OK;\n";
+            ss << "}\n";
+            return ss.str();
+        }
         ss << "#include \"ps2_runtime.h\"\n";
         ss << "#include <ps2_recompiled_functions.h>\n";
         ss << "#include \"ps2_stubs.h\"\n";
@@ -206,10 +260,13 @@ namespace ps2recomp
         }
 
         ss << "\n";
-        ss << "extern const uint32_t g_ps2RecompiledFunctionTableBase = 0x" << std::hex << tableBase << "u;\n";
-        ss << "extern const uint32_t g_ps2RecompiledFunctionTableEnd = 0x" << std::hex << tableEnd << "u;\n";
-        ss << "extern const uint32_t g_ps2RecompiledFunctionTableSlotCount = " << std::dec << slotCount << "u;\n";
-        ss << "PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable[" << std::dec << (slotCount == 0u ? 1u : slotCount) << "u] = {};\n\n";
+        // The runtime declares the table globals as variables (a guest-ABI host fills them at run time); here they are
+        // constant-initialised, so the static initializer below can fill the table before main.
+        ss << "uint32_t g_ps2RecompiledFunctionTableBase = 0x" << std::hex << tableBase << "u;\n";
+        ss << "uint32_t g_ps2RecompiledFunctionTableEnd = 0x" << std::hex << tableEnd << "u;\n";
+        ss << "uint32_t g_ps2RecompiledFunctionTableSlotCount = " << std::dec << slotCount << "u;\n";
+        ss << "static PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTableStorage[" << std::dec << (slotCount == 0u ? 1u : slotCount) << "u] = {};\n";
+        ss << "PS2Runtime::RecompiledFunction *g_ps2RecompiledFunctionTable = g_ps2RecompiledFunctionTableStorage;\n\n";
 
         ss << "namespace {\n";
         ss << "struct GeneratedFunctionTableInitializer {\n";

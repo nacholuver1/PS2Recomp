@@ -315,7 +315,7 @@ void register_code_generator_tests()
                  "End must be raised to table_end_min");
         t.IsTrue(raised.find("g_ps2RecompiledFunctionTableSlotCount = 64u;") != std::string::npos,
                  "SlotCount must follow the raised End");
-        t.IsTrue(raised.find("g_ps2RecompiledFunctionTable[64u] = {};") != std::string::npos,
+        t.IsTrue(raised.find("g_ps2RecompiledFunctionTableStorage[64u] = {};") != std::string::npos,
                  "the table array must be sized for the raised End");
 
         gen.setFunctionTableOptions("", 0x140002u);
@@ -329,6 +329,44 @@ void register_code_generator_tests()
                  "register mode must emit the raised End");
         t.IsTrue(reg.find("((0x140004u - base) >> 2) > slotCount") != std::string::npos,
                  "the fit check must use the set's own entries, not the raised End");
+    });
+
+    tc.Run("guest ABI mode: one freestanding header and a register function without stdio", [](TestCase &t) {
+        Function func;
+        func.name = "only";
+        func.start = 0x140000;
+        func.end = 0x140004;
+        func.isRecompiled = true;
+
+        CodeGenerator gen({}, {});
+        gen.setRenamedFunctions({{func.start, "only_0x140000"}});
+        gen.setFunctionTableOptions("kzRegister", 0x140100u);
+        gen.setGuestAbi(true);
+
+        const std::string generated = gen.generateFunction(func, {makeNop(func.start)}, true);
+        t.IsTrue(generated.find("#include \"ps2_guest_abi.h\"") != std::string::npos,
+                 "guest code includes the guest ABI header");
+        t.IsTrue(generated.find("ps2_runtime.h") == std::string::npos &&
+                     generated.find("ps2_runtime_macros.h") == std::string::npos &&
+                     generated.find("ps2_syscalls.h") == std::string::npos &&
+                     generated.find("ps2_stubs.h") == std::string::npos && generated.find("<stdexcept>") == std::string::npos,
+                 "guest code must not include host runtime or C++ library headers");
+
+        const std::string reg = gen.generateFunctionRegistration({func}, {});
+        t.IsTrue(reg.find("PS2_GUEST_REGISTER(kzRegister)") != std::string::npos, "register function named by the config");
+        t.IsTrue(reg.find("::ps2guest::bind(api)") != std::string::npos, "the ABI is checked before anything else");
+        t.IsTrue(reg.find("table->setBegin = 0x140000u;") != std::string::npos &&
+                     reg.find("table->setEnd = 0x140100u;") != std::string::npos,
+                 "the query reports the set's range, End raised by table_end_min");
+        t.IsTrue(reg.find("((0x140004u - base) >> 2) > slotCount") != std::string::npos &&
+                     reg.find("return PS2_GUEST_ERR_RANGE;") != std::string::npos,
+                 "a table that does not fit is refused with an error code");
+        t.IsTrue(reg.find("{0x140000u, &only_0x140000},") != std::string::npos &&
+                     reg.find("slots[(e.address - base) >> 2] = reinterpret_cast<void *>(e.fn);") != std::string::npos,
+                 "slots are filled relative to the host's base");
+        t.IsTrue(reg.find("fprintf") == std::string::npos && reg.find("abort") == std::string::npos &&
+                     reg.find("g_ps2RecompiledFunctionTable") == std::string::npos && reg.find("ps2_runtime.h") == std::string::npos,
+                 "no stdio, no abort, no host globals in guest mode");
     });
 
     tc.Run("unsigned integer loads use explicit zero extension", [](TestCase &t) {

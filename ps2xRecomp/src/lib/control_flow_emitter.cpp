@@ -304,8 +304,15 @@ namespace ps2recomp
         {
             m_ss << indent << "    ctx->pc = getRegU32(ctx, 31);\n";
         }
-        m_ss << indent << "    " << (isSyscall ? "ps2_syscalls::" : "ps2_stubs::")
-             << handlerName << "(rdram, ctx, runtime);\n";
+        if (m_gen.m_guestAbi)
+        {
+            m_ss << indent << "    " << (isSyscall ? "PS2_CALL_SYSCALL(" : "PS2_CALL_STUB(") << handlerName << ");\n";
+        }
+        else
+        {
+            m_ss << indent << "    " << (isSyscall ? "ps2_syscalls::" : "ps2_stubs::")
+                 << handlerName << "(rdram, ctx, runtime);\n";
+        }
         m_ss << indent << "}\n";
 
         if (kind == StaticBranchKind::Jump)

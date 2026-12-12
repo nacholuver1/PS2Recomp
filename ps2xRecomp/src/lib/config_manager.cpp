@@ -81,6 +81,11 @@ namespace ps2recomp
             };
             requireIdentifier(config.symbolPrefix, "symbol_prefix");
             requireIdentifier(config.tableRegisterFunction, "table_register_function");
+            config.guestAbi = toml::find_or<bool>(general, "guest_abi", config.guestAbi);
+            if (config.guestAbi && config.tableRegisterFunction.empty())
+            {
+                throw std::runtime_error("guest_abi needs table_register_function (the set's register function name)");
+            }
             if (general.contains("table_end_min"))
             {
                 const auto &endMinValue = general.at("table_end_min");
@@ -340,6 +345,8 @@ namespace ps2recomp
             general["table_register_function"] = config.tableRegisterFunction;
         if (config.tableEndMin != 0u)
             general["table_end_min"] = static_cast<int64_t>(config.tableEndMin);
+        if (config.guestAbi)
+            general["guest_abi"] = true;
         general["skip"] = config.skipFunctions;
         general["stubs"] = config.stubImplementations;
         general["entry_points"] = config.entryPointHints;

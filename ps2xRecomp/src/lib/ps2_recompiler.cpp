@@ -99,8 +99,15 @@ namespace ps2recomp
             return 1;
         }
 
-        void writeCombinedOutputPreamble(std::ostream &output)
+        void writeCombinedOutputPreamble(std::ostream &output, bool guestAbi)
         {
+            if (guestAbi)
+            {
+                output << "#include \"ps2_guest_abi.h\"\n";
+                output << "#include <ps2_recompiled_functions.h>\n";
+                output << "#include <ps2_recompiled_stubs.h>\n\n";
+                return;
+            }
             output << "#include <stdexcept>\n";
             output << "#include <ps2_recompiled_functions.h>\n\n";
             output << "#include \"ps2_runtime_macros.h\"\n";
@@ -1051,6 +1058,7 @@ namespace ps2recomp
             m_codeGenerator->setReporter(&m_reporter);
             m_codeGenerator->setSymbolPrefix(m_config.symbolPrefix);
             m_codeGenerator->setFunctionTableOptions(m_config.tableRegisterFunction, m_config.tableEndMin);
+            m_codeGenerator->setGuestAbi(m_config.guestAbi);
             std::unordered_map<uint32_t, std::string> relocationCallNames;
             relocationCallNames.reserve(m_relocations.size());
             for (const auto &reloc : m_relocations)
@@ -1348,7 +1356,10 @@ namespace ps2recomp
 
                     if (function.isSkipped)
                     {
-                        stub << "ps2_stubs::TODO_NAMED(\"" << escapeCStringLiteral(function.name) << "\", rdram, ctx, runtime); ";
+                        if (m_config.guestAbi)
+                            stub << "PS2_CALL_TODO(\"" << escapeCStringLiteral(function.name) << "\"); ";
+                        else
+                            stub << "ps2_stubs::TODO_NAMED(\"" << escapeCStringLiteral(function.name) << "\", rdram, ctx, runtime); ";
                     }
                     else
                     {
@@ -1364,11 +1375,17 @@ namespace ps2recomp
                         const std::string_view resolvedStubName = ps2_runtime_calls::resolveStubName(dispatchName);
                         if (!resolvedSyscallName.empty())
                         {
-                            stub << "ps2_syscalls::" << resolvedSyscallName << "(rdram, ctx, runtime); ";
+                            if (m_config.guestAbi)
+                                stub << "PS2_CALL_SYSCALL(" << resolvedSyscallName << "); ";
+                            else
+                                stub << "ps2_syscalls::" << resolvedSyscallName << "(rdram, ctx, runtime); ";
                         }
                         else if (!resolvedStubName.empty())
                         {
-                            stub << "ps2_stubs::" << resolvedStubName << "(rdram, ctx, runtime); ";
+                            if (m_config.guestAbi)
+                                stub << "PS2_CALL_STUB(" << resolvedStubName << "); ";
+                            else
+                                stub << "ps2_stubs::" << resolvedStubName << "(rdram, ctx, runtime); ";
                         }
                         else
                         {
@@ -1376,7 +1393,10 @@ namespace ps2recomp
                             {
                                 dispatchName = function.name;
                             }
-                            stub << "ps2_stubs::TODO_NAMED(\"" << escapeCStringLiteral(dispatchName) << "\", rdram, ctx, runtime); ";
+                            if (m_config.guestAbi)
+                                stub << "PS2_CALL_TODO(\"" << escapeCStringLiteral(dispatchName) << "\"); ";
+                            else
+                                stub << "ps2_stubs::TODO_NAMED(\"" << escapeCStringLiteral(dispatchName) << "\", rdram, ctx, runtime); ";
                         }
                     }
 
@@ -1427,6 +1447,12 @@ namespace ps2recomp
                         }
 
                         std::stringstream stubFile;
+                        if (m_config.guestAbi)
+                        {
+                            stubFile << "#include \"ps2_guest_abi.h\"\n\n";
+                            stubFile << generatedStubs.at(function.start) << "\n";
+                            return stubFile.str();
+                        }
                         stubFile << "#include \"ps2_runtime.h\"\n";
                         stubFile << "#include \"ps2_syscalls.h\"\n";
                         stubFile << "#include \"ps2_stubs.h\"\n";
@@ -1461,7 +1487,7 @@ namespace ps2recomp
                     throw std::runtime_error("Failed to open combined output: " + outputPath.string());
                 }
 
-                writeCombinedOutputPreamble(combinedOutput);
+                writeCombinedOutputPreamble(combinedOutput, m_config.guestAbi);
 
                 if (outputWorkerCount <= 1)
                 {
@@ -1882,9 +1908,16 @@ namespace ps2recomp
             std::stringstream ss;
 
             ss << "#pragma once\n\n";
-            ss << "#include <cstdint>\n";
-            ss << "#include \"ps2_runtime.h\"\n";
-            ss << "#include \"ps2_syscalls.h\"\n\n";
+            if (m_config.guestAbi)
+            {
+                ss << "#include \"ps2_guest_abi.h\"\n\n";
+            }
+            else
+            {
+                ss << "#include <cstdint>\n";
+                ss << "#include \"ps2_runtime.h\"\n";
+                ss << "#include \"ps2_syscalls.h\"\n\n";
+            }
             // ss << "namespace ps2recomp {\n";
             // ss << "namespace stubs {\n\n";
 
@@ -1939,9 +1972,16 @@ namespace ps2recomp
             ss << "#ifndef PS2_RECOMPILED_FUNCTIONS_H\n";
             ss << "#define PS2_RECOMPILED_FUNCTIONS_H\n\n";
 
-            ss << "#include <cstdint>\n\n";
-            ss << "struct R5900Context;\n";
-            ss << "class PS2Runtime;\n\n";
+            if (m_config.guestAbi)
+            {
+                ss << "#include \"ps2_guest_abi.h\"\n\n";
+            }
+            else
+            {
+                ss << "#include <cstdint>\n\n";
+                ss << "struct R5900Context;\n";
+                ss << "class PS2Runtime;\n\n";
+            }
 
             for (const auto &function : m_functions)
             {

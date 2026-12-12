@@ -192,6 +192,12 @@ namespace ps2recomp
         std::string tableRegisterFunction;
         // The emitted table End is max(computed End, this value); SlotCount follows.
         uint32_t tableEndMin = 0;
+        // Guest ABI mode (docs: ps2xRuntime/include/ps2_guest_abi.h). Generated code includes ps2_guest_abi.h only (no
+        // C++ library, no host runtime headers), so it can be compiled freestanding into a game DLL; stubs and syscalls
+        // are called by index through the host's table (PS2_CALL_STUB/PS2_CALL_SYSCALL), and register_functions.cpp
+        // defines `int32_t <table_register_function>(const Ps2HostApi*, Ps2GuestTable*)` (k2_register in a DLL).
+        // Needs table_register_function.
+        bool guestAbi = false;
         std::vector<std::string> skipFunctions;
         std::unordered_map<uint32_t, std::string> patches;
         std::vector<std::string> stubImplementations;

@@ -59,6 +59,8 @@ namespace ps2recomp
         void setSymbolPrefix(const std::string &prefix);
         // Register-function mode and minimum End for register_functions.cpp (see RecompilerConfig).
         void setFunctionTableOptions(const std::string &registerFunctionName, uint32_t tableEndMin);
+        // Guest ABI mode (RecompilerConfig::guestAbi).
+        void setGuestAbi(bool guestAbi) { m_guestAbi = guestAbi; }
 
         AnalysisResult collectInternalBranchTargets(const Function &function,
                                                   const std::vector<Instruction> &instructions,
@@ -78,6 +80,7 @@ namespace ps2recomp
         std::string m_symbolPrefix;
         std::string m_tableRegisterFunction;
         uint32_t m_tableEndMin = 0;
+        bool m_guestAbi = false;
 
         std::string translateInstruction(const Instruction &inst);
         std::string translateInstruction(const Instruction &inst, const MemoryAccessHint &memoryHint);
