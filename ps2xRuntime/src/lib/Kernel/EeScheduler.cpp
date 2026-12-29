@@ -1414,6 +1414,44 @@ uint32_t EeScheduler::invocationStackTop()
         return existing->second;
     }
     constexpr uint32_t kInvocationStackSize = 0x4000u;
+
+    // Threads that are deleted leave their stacks behind (Kessen II creates and deletes two per movie, and
+    // only about 31 fit). Hand one of those to the new owner, unless a surviving context still points into
+    // it: a thread started without a stack of its own inherits its caller's stack pointer.
+    const auto inUse = [this, kInvocationStackSize](uint32_t stackTop)
+    {
+        // reserveAsyncCallbackStack returns the reservation's end less 16 bytes.
+        const uint32_t base = stackTop + 0x10u - kInvocationStackSize;
+        const auto pointsInside = [base, kInvocationStackSize](const R5900Context &context)
+        {
+            // Compare the RAM offsets: the same stack can be written through the cached or uncached aliases.
+            return (getRegU32(&context, 29) & PS2_RAM_MASK) - (base & PS2_RAM_MASK) < kInvocationStackSize;
+        };
+        const auto invocationInside = [&pointsInside](const GuestInvocation &invocation)
+        {
+            return pointsInside(invocation.context);
+        };
+        for (const auto &[id, item] : m_threads)
+        {
+            if ((item.status != EeThreadStatus::Dormant && pointsInside(item.context)) ||
+                std::any_of(item.invocations.begin(), item.invocations.end(), invocationInside))
+            {
+                return true;
+            }
+        }
+        return std::any_of(m_pendingInvocations.begin(), m_pendingInvocations.end(), invocationInside);
+    };
+    for (auto it = m_invocationStackTops.begin(); it != m_invocationStackTops.end(); ++it)
+    {
+        const auto previousOwner = static_cast<int32_t>(it->first >> 32u);
+        if (!m_threads.contains(previousOwner) && !inUse(it->second))
+        {
+            auto slot = m_invocationStackTops.extract(it);
+            slot.key() = key;
+            return m_invocationStackTops.insert(std::move(slot)).position->second;
+        }
+    }
+
     const uint32_t top = m_runtime.reserveAsyncCallbackStack(kInvocationStackSize, 16u);
     if (top == 0u)
     {

@@ -450,6 +450,143 @@ namespace
         return true;
     }
 
+    // Kessen2-Recomp issue #4: each movie creates and deletes two threads; their invocation stacks were never reused.
+    constexpr uint32_t kRecycleMainPc = 0x00160600u;
+    constexpr uint32_t kRecycleWorkerPc = 0x00160610u;
+    constexpr uint32_t kRecycleHolderPc = 0x00160620u;
+    constexpr uint32_t kRecycleParentPc = 0x00160630u;
+    constexpr uint32_t kRecycleDonePc = 0x00160640u;
+    constexpr uint32_t kRecycleRounds = 48u; // the stack area has 32 slots
+
+    uint32_t g_recycleRounds = 0u;
+    uint32_t g_recycleRuns = 0u;
+    int g_recycleLastId = 0;
+    bool g_recycleSelfDelete = false;
+    uint32_t g_recycleHeldSp = 0u;
+    bool g_recycleHeldSpReused = false;
+    int g_recycleSemaphoreId = 0;
+
+    int startRecycleThread(EeScheduler &scheduler, const R5900Context &caller, uint32_t entry, uint32_t stack)
+    {
+        EeThreadCreateParams params{};
+        params.entry = entry;
+        params.stack = stack;
+        params.stackSize = stack != 0u ? 0x1000u : 0u;
+        params.priority = 10;
+        const int id = scheduler.createThread(params);
+        scheduler.startThread(id, 0u, caller, false);
+        return id;
+    }
+
+    void recycleWorker(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeScheduler &scheduler = runtime->eeScheduler();
+        g_recycleHeldSpReused |= scheduler.invocationStackTop() == g_recycleHeldSp;
+        ++g_recycleRuns;
+        ctx->pc = 0u;
+        scheduler.exitCurrent(g_recycleSelfDelete);
+    }
+
+    // Takes a stack and stays blocked, so its thread record survives.
+    void recycleHolder(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeScheduler &scheduler = runtime->eeScheduler();
+        g_recycleHeldSp = scheduler.invocationStackTop();
+        ctx->pc = kRecycleDonePc;
+        scheduler.waitSemaphore(g_recycleSemaphoreId);
+    }
+
+    // Starts a thread with no stack of its own, which inherits this thread's invocation stack, then exits.
+    void recycleParent(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeScheduler &scheduler = runtime->eeScheduler();
+        g_recycleHeldSp = scheduler.invocationStackTop();
+        R5900Context caller = *ctx;
+        // Somewhere inside the stack, written through the uncached alias of the same RAM.
+        setRegU32(caller, 29, (g_recycleHeldSp - 0x100u) | 0x20000000u);
+        EeThreadCreateParams params{};
+        params.entry = kRecycleDonePc;
+        params.priority = 9;
+        const int id = scheduler.createThread(params);
+        scheduler.startThread(id, 0u, caller, false);
+        ctx->pc = 0u;
+        scheduler.exitCurrent(true);
+    }
+
+    // The inheriting thread and a released holder end here: block for good.
+    void recycleDone(uint8_t *, R5900Context *, PS2Runtime *runtime)
+    {
+        runtime->eeScheduler().waitSemaphore(g_recycleSemaphoreId);
+    }
+
+    void recycleMain(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeScheduler &scheduler = runtime->eeScheduler();
+        if (g_recycleLastId != 0 && !g_recycleSelfDelete)
+        {
+            uint32_t ownedStack = 0u;
+            scheduler.deleteThread(g_recycleLastId, ownedStack);
+        }
+        if (g_recycleRounds++ == kRecycleRounds)
+        {
+            ctx->pc = 0u;
+            runtime->requestStop();
+            return;
+        }
+        g_recycleLastId = startRecycleThread(scheduler, *ctx, kRecycleWorkerPc, 0x1C000u);
+    }
+
+    void recycleStart(uint8_t *, R5900Context *ctx, PS2Runtime *runtime, uint32_t firstEntry)
+    {
+        EeScheduler &scheduler = runtime->eeScheduler();
+        int oldPriority = 0;
+        scheduler.changePriority(EeScheduler::kMainThreadId, 50, false, oldPriority);
+        g_recycleSemaphoreId = scheduler.createSemaphore(0, 1, 0u, 0u);
+        ctx->pc = kRecycleMainPc;
+        if (firstEntry != 0u)
+        {
+            startRecycleThread(scheduler, *ctx, firstEntry, 0x1D000u);
+        }
+    }
+    void recycleStartPlain(uint8_t *r, R5900Context *c, PS2Runtime *rt) { recycleStart(r, c, rt, 0u); }
+    void recycleStartHolder(uint8_t *r, R5900Context *c, PS2Runtime *rt) { recycleStart(r, c, rt, kRecycleHolderPc); }
+    void recycleStartParent(uint8_t *r, R5900Context *c, PS2Runtime *rt) { recycleStart(r, c, rt, kRecycleParentPc); }
+
+    bool runStackRecycling(TestEnv &env, PS2Runtime::RecompiledFunction first, bool selfDelete)
+    {
+        constexpr uint32_t kRecycleStartPc = 0x001605F0u;
+        env.runtime.registerFunction(kRecycleStartPc, first);
+        env.runtime.registerFunction(kRecycleMainPc, recycleMain);
+        env.runtime.registerFunction(kRecycleWorkerPc, recycleWorker);
+        env.runtime.registerFunction(kRecycleHolderPc, recycleHolder);
+        env.runtime.registerFunction(kRecycleParentPc, recycleParent);
+        env.runtime.registerFunction(kRecycleDonePc, recycleDone);
+
+        g_recycleRounds = 0u;
+        g_recycleRuns = 0u;
+        g_recycleLastId = 0;
+        g_recycleSelfDelete = selfDelete;
+        g_recycleHeldSp = 0u;
+        g_recycleHeldSpReused = false;
+
+        R5900Context mainContext{};
+        mainContext.pc = kRecycleStartPc;
+        env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+        try
+        {
+            env.runtime.eeScheduler().run();
+        }
+        catch (const std::runtime_error &error)
+        {
+            if (std::string_view(error.what()) != "EE invocation stack space exhausted")
+            {
+                throw;
+            }
+            return false;
+        }
+        return true;
+    }
+
     // Kessen II freeze fix B (docs/freeze-fix-plan.md): what the scheduler's event pass does and in what order.
     // Trace marks: 1 first guest function, 9 the function it returns to, others as noted per test.
     constexpr uint32_t kPassMainPc = 0x00161000u;
@@ -904,6 +1041,35 @@ void register_ps2_runtime_interrupt_tests()
                 t.Equals(g_sequenceSps[kPresetIndex + 1u], g_sequenceExpectedSp,
                          "the member after the preset one should use the shared stack");
             }
+        });
+
+        tc.Run("self-deleted threads give their invocation stacks back", [](TestCase &t)
+        {
+            TestEnv env;
+            const bool completed = runStackRecycling(env, recycleStartPlain, true);
+            cleanupRuntime(env);
+            t.IsTrue(completed, "short-lived threads must not exhaust invocation stack space");
+            t.Equals(g_recycleRuns, kRecycleRounds, "every worker must run");
+        });
+
+        tc.Run("deleted threads give back stacks, a living thread keeps its own", [](TestCase &t)
+        {
+            TestEnv env;
+            const bool completed = runStackRecycling(env, recycleStartHolder, false);
+            cleanupRuntime(env);
+            t.IsTrue(completed, "short-lived threads must not exhaust invocation stack space");
+            t.Equals(g_recycleRuns, kRecycleRounds, "every worker must run");
+            t.IsFalse(g_recycleHeldSpReused, "a blocked thread's stack must not be handed out again");
+        });
+
+        tc.Run("a deleted thread's stack still in use by another thread is not reused", [](TestCase &t)
+        {
+            TestEnv env;
+            const bool completed = runStackRecycling(env, recycleStartParent, true);
+            cleanupRuntime(env);
+            t.IsTrue(completed, "short-lived threads must not exhaust invocation stack space");
+            t.Equals(g_recycleRuns, kRecycleRounds, "every worker must run");
+            t.IsFalse(g_recycleHeldSpReused, "an inherited stack must not be handed out again");
         });
 
         tc.Run("iSignalSema defers selection until IRQ return", [](TestCase &t)
